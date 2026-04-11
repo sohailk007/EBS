@@ -1,0 +1,148 @@
+SET SERVEROUTPUT ON;
+
+DECLARE
+    l_status        VARCHAR2(10);
+    l_msg           VARCHAR2(500);
+    l_request_id    NUMBER;
+
+    -- Cursor vars
+    l_cursor        SYS_REFCURSOR;
+    v_code          VARCHAR2(30);
+    v_name          VARCHAR2(240);
+    v_desc          VARCHAR2(4000);
+    v_total         NUMBER;
+    v_upcoming      NUMBER;
+    v_inprogress    NUMBER;
+    v_earliest      DATE;
+    v_latest        DATE;
+
+BEGIN
+    DBMS_OUTPUT.PUT_LINE('====================================');
+    DBMS_OUTPUT.PUT_LINE('🚀 FULL TEST: Create Event Type Flow');
+    DBMS_OUTPUT.PUT_LINE('====================================');
+
+    ------------------------------------------------------------------
+    -- STEP 0: CHECK EXISTING
+    ------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE('--- STEP 0: CHECK EXISTING ---');
+
+    DECLARE
+        l_count NUMBER;
+    BEGIN
+        SELECT COUNT(*) INTO l_count
+        FROM fnd_lookup_values
+        WHERE lookup_type = 'OTA_EVENT_TYPE'
+        AND lookup_code = 'WEBINAR';
+
+        IF l_count > 0 THEN
+            DBMS_OUTPUT.PUT_LINE('⚠ WEBINAR already exists in main table');
+        ELSE
+            DBMS_OUTPUT.PUT_LINE('✅ WEBINAR does not exist');
+        END IF;
+    END;
+
+    ------------------------------------------------------------------
+    -- STEP 1: CREATE REQUEST
+    ------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE(CHR(10)||'--- STEP 1: CREATE REQUEST ---');
+
+    XXOOREDO_PEOPLE_APPS_UTIL.CreateEventType_Request(
+        p_event_type_code => 'WEBINAR',
+        p_event_type_name => 'Webinar',
+        p_description     => 'Online training session',
+        x_return_status   => l_status,
+        x_msg_data        => l_msg
+    );
+
+    DBMS_OUTPUT.PUT_LINE('Status  : ' || l_status);
+    DBMS_OUTPUT.PUT_LINE('Message : ' || l_msg);
+
+    ------------------------------------------------------------------
+    -- STEP 2: GET REQUEST ID
+    ------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE(CHR(10)||'--- STEP 2: FETCH REQUEST ID ---');
+
+    SELECT MAX(request_id)
+    INTO l_request_id
+    FROM xx_event_types_stg;
+
+    DBMS_OUTPUT.PUT_LINE('Request ID: ' || l_request_id);
+
+    ------------------------------------------------------------------
+    -- STEP 3: VERIFY STAGING
+    ------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE(CHR(10)||'--- STEP 3: VERIFY STAGING ---');
+
+    FOR rec IN (
+        SELECT request_id, event_type_code, event_type_name, status
+        FROM xx_event_types_stg
+        WHERE request_id = l_request_id
+    ) LOOP
+        DBMS_OUTPUT.PUT_LINE('ID     : ' || rec.request_id);
+        DBMS_OUTPUT.PUT_LINE('Code   : ' || rec.event_type_code);
+        DBMS_OUTPUT.PUT_LINE('Name   : ' || rec.event_type_name);
+        DBMS_OUTPUT.PUT_LINE('Status : ' || rec.status);
+    END LOOP;
+
+    ------------------------------------------------------------------
+    -- STEP 4: APPROVE REQUEST
+    ------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE(CHR(10)||'--- STEP 4: APPROVE REQUEST ---');
+
+    XXOOREDO_PEOPLE_APPS_UTIL.CreateEventType_Approve(
+        p_request_id    => l_request_id,
+        x_return_status => l_status,
+        x_msg_data      => l_msg
+    );
+
+    DBMS_OUTPUT.PUT_LINE('Status  : ' || l_status);
+    DBMS_OUTPUT.PUT_LINE('Message : ' || l_msg);
+
+    ------------------------------------------------------------------
+    -- STEP 5: VERIFY MAIN TABLE
+    ------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE(CHR(10)||'--- STEP 5: VERIFY MAIN TABLE ---');
+
+    FOR rec IN (
+        SELECT lookup_code, meaning, description
+        FROM fnd_lookup_values
+        WHERE lookup_type = 'OTA_EVENT_TYPE'
+        AND lookup_code = 'WEBINAR'
+    ) LOOP
+        DBMS_OUTPUT.PUT_LINE('Code : ' || rec.lookup_code);
+        DBMS_OUTPUT.PUT_LINE('Name : ' || rec.meaning);
+        DBMS_OUTPUT.PUT_LINE('Desc : ' || rec.description);
+    END LOOP;
+
+    ------------------------------------------------------------------
+    -- STEP 6: VERIFY API OUTPUT
+    ------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE(CHR(10)||'--- STEP 6: VERIFY GetEventTypes API ---');
+
+    XXOOREDO_PEOPLE_APPS_UTIL.GetEventTypes(l_status, l_msg, l_cursor);
+
+    LOOP
+        FETCH l_cursor INTO v_code, v_name, v_desc,
+                             v_total, v_upcoming, v_inprogress,
+                             v_earliest, v_latest;
+        EXIT WHEN l_cursor%NOTFOUND;
+
+        IF v_code = 'WEBINAR' THEN
+            DBMS_OUTPUT.PUT_LINE('✅ FOUND IN API: ' || v_code || ' - ' || v_name);
+        END IF;
+    END LOOP;
+
+    CLOSE l_cursor;
+
+    DBMS_OUTPUT.PUT_LINE(CHR(10)||'====================================');
+    DBMS_OUTPUT.PUT_LINE('✅ TEST COMPLETED');
+    DBMS_OUTPUT.PUT_LINE('====================================');
+
+EXCEPTION
+    WHEN OTHERS THEN
+        DBMS_OUTPUT.PUT_LINE('❌ ERROR: ' || SQLERRM);
+        IF l_cursor%ISOPEN THEN
+            CLOSE l_cursor;
+        END IF;
+END;
+/
