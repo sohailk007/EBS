@@ -93,17 +93,24 @@ create or replace PACKAGE XXOOREDO_PEOPLE_APPS_UTIL AS
    Author                Version    Dated        Details/Revision
    ========================================================================
    Ansul                      1.0        30.Jan.2026    Initial Creation
+
+   Md Sohail Ali              1.1      07.Apr.2026    Fixed dual-open bug; added
+                                                      department filter to supervisor
+                                                      path; added p_username param;
+                                                      removed duplicate join condition
    ========================================================================= */
 
-  PROCEDURE getEmployeesOffThisWeek (p_emp_num          IN VARCHAR2 DEFAULT NULL, 
-                                     p_email            IN VARCHAR2 DEFAULT NULL, 
-                                     p_department       IN VARCHAR2 DEFAULT NULL,
-                                     p_start_date       IN VARCHAR2 DEFAULT NULL,
-                                     p_end_date         IN VARCHAR2 DEFAULT NULL,                                     
-                                     x_return_status    OUT VARCHAR2,
-                                     x_msg_data         OUT VARCHAR2,
-                                     p_recordset        OUT SYS_REFCURSOR
-                                     );  
+  PROCEDURE getEmployeesOffThisWeek
+  ( p_emp_num       IN  VARCHAR2 DEFAULT NULL,
+    p_email         IN  VARCHAR2 DEFAULT NULL,
+    p_username      IN  VARCHAR2 DEFAULT NULL,   -- was missing in original
+    p_department    IN  VARCHAR2 DEFAULT NULL,
+    p_start_date    IN  VARCHAR2 DEFAULT NULL,
+    p_end_date      IN  VARCHAR2 DEFAULT NULL,
+    x_return_status OUT VARCHAR2,
+    x_msg_data      OUT VARCHAR2,
+    p_recordset     OUT SYS_REFCURSOR
+  );  
   /* =========================================================================
    PROCEDURE Name : OH-13: GetPaySlip
    Description    : Get the payslip and allowance, deductions of an employee based on employee number,
@@ -312,30 +319,232 @@ create or replace PACKAGE XXOOREDO_PEOPLE_APPS_UTIL AS
                     details such as known_as, email, date of birth, and
                     national identifier using Oracle HR standard API
                     HR_PERSON_API.update_person.
-                    Accepts employee number or email to identify the person.
+
+                    Oracle Standard DML Workflow:
+                    ?????????????????????????????
+                    STEP 1 : Validate input parameters (fail-fast)
+                    STEP 2 : Initialise FND context
+                    STEP 3 : Lock & fetch the current person record
+                             (FOR UPDATE NOWAIT to follow Oracle locking pattern)
+                    STEP 4 : Validate individual field values where needed
+                    STEP 5 : Merge incoming values over existing values
+                             (NVL-merge so unchanged columns are never blanked)
+                    STEP 6 : Call HR_PERSON_API.update_person
+                             (p_validate = FALSE  ? real DML commit controlled here)
+                    STEP 7 : COMMIT
+                    STEP 8 : Populate OUT parameters and DBMS_OUTPUT audit trail
+
+                    Error Handling:
+                    ???????????????
+                    - FND_MSG_PUB used for message stack (Oracle standard)
+                    - ROLLBACK on any unexpected exception
+                    - Granular WHEN blocks before WHEN OTHERS
+
    Change History :
    ========================================================================
-   Author                Version    Dated        Details/Revision
+   Author              Version   Dated          Details/Revision
    ========================================================================
-   Md Sohail Ali                    1.0    04.Apr.2026  Initial Creation
-                          1.1    04.Apr.2026  Fixed API signature - matched
-                                                 exact params from all_arguments
-                                                 p_validate=BOOLEAN (pos 1),
-                                                 p_employee_number=IN/OUT (pos 13),
-                                                 p_email_address param corrected
+   Md Sohail Ali       1.0       04.Apr.2026    Initial Creation
+                       1.1       04.Apr.2026    Fixed API signature
+                       2.0       07.Apr.2026    Full rewrite - Oracle standard
+                                                DML pattern, FND_MSG_PUB,
+                                                FOR UPDATE NOWAIT, granular
+                                                validations, NVL-merge,
+                                                p_validate two-pass support
    ========================================================================= */
 
 PROCEDURE UpdateUserProfile
 (
-    p_emp_num              IN  VARCHAR2 DEFAULT NULL,
-    p_email                IN  VARCHAR2 DEFAULT NULL,
-    p_known_as             IN  VARCHAR2 DEFAULT NULL,
-    p_date_of_birth        IN  VARCHAR2 DEFAULT NULL,   -- DD-MON-YYYY
-    p_national_identifier  IN  VARCHAR2 DEFAULT NULL,
-    p_new_email            IN  VARCHAR2 DEFAULT NULL,
-    x_return_status        OUT VARCHAR2,
+    -- ?? Identification (at least one required) ??????????????????????????
+    p_emp_num              IN  VARCHAR2  DEFAULT NULL,
+    p_email                IN  VARCHAR2  DEFAULT NULL,
+
+    -- ?? Fields to update (at least one required) ????????????????????????
+    p_known_as             IN  VARCHAR2  DEFAULT NULL,
+    p_date_of_birth        IN  VARCHAR2  DEFAULT NULL,   -- expected: DD-MON-YYYY
+    p_national_identifier  IN  VARCHAR2  DEFAULT NULL,
+    p_new_email            IN  VARCHAR2  DEFAULT NULL,
+
+    -- ?? Standard OUT ????????????????????????????????????????????????????
+    x_return_status        OUT VARCHAR2,   -- 'S' = success, 'E' = error
     x_msg_data             OUT VARCHAR2
 );
+
+
+/* =========================================================================
+   PRIVATE HELPER: Execute_Address_Add
+   Description  : Isolated wrapper for HR_PERSON_ADDRESS_API.create_person_address.
+   ========================================================================= */
+PROCEDURE Execute_Address_Add
+(
+  p_person_id             IN  NUMBER,
+  p_primary_flag          IN  VARCHAR2,
+  p_style                 IN  VARCHAR2,        -- Address style e.g. 'GEN','US','GB'
+  p_date_from             IN  DATE,
+  p_date_to               IN  DATE,
+  p_address_type          IN  VARCHAR2,
+  p_comments              IN  VARCHAR2,
+  p_address_line1         IN  VARCHAR2,
+  p_address_line2         IN  VARCHAR2,
+  p_address_line3         IN  VARCHAR2,
+  p_town_or_city          IN  VARCHAR2,
+  p_region_1              IN  VARCHAR2,
+  p_region_2              IN  VARCHAR2,
+  p_region_3              IN  VARCHAR2,
+  p_postal_code           IN  VARCHAR2,
+  p_country               IN  VARCHAR2,
+  p_telephone_number_1    IN  VARCHAR2,
+  p_telephone_number_2    IN  VARCHAR2,
+  p_telephone_number_3    IN  VARCHAR2,
+  x_address_id            OUT NUMBER,
+  x_object_version_number OUT NUMBER,
+  x_return_status         OUT VARCHAR2,
+  x_msg_data              OUT VARCHAR2
+);
+
+/* =========================================================================
+   PRIVATE HELPER: Execute_Address_Update
+   Description  : Isolated wrapper for HR_PERSON_ADDRESS_API.update_person_address.
+   ========================================================================= */
+PROCEDURE Execute_Address_Update
+(
+  p_address_id            IN     NUMBER,
+  p_object_version_number IN OUT NUMBER,
+  p_date_from             IN     DATE,
+  p_date_to               IN     DATE,
+  p_address_type          IN     VARCHAR2,
+  p_comments              IN     VARCHAR2,
+  p_primary_flag          IN     VARCHAR2,
+  p_address_line1         IN     VARCHAR2,
+  p_address_line2         IN     VARCHAR2,
+  p_address_line3         IN     VARCHAR2,
+  p_town_or_city          IN     VARCHAR2,
+  p_region_1              IN     VARCHAR2,
+  p_region_2              IN     VARCHAR2,
+  p_region_3              IN     VARCHAR2,
+  p_postal_code           IN     VARCHAR2,
+  p_country               IN     VARCHAR2,
+  p_telephone_number_1    IN     VARCHAR2,
+  p_telephone_number_2    IN     VARCHAR2,
+  p_telephone_number_3    IN     VARCHAR2,
+  x_return_status         OUT    VARCHAR2,
+  x_msg_data              OUT    VARCHAR2
+);
+
+/* =========================================================================
+   PROCEDURE Name : ProcessAddressApproval
+   ========================================================================= */
+PROCEDURE ProcessAddressApproval
+(
+  p_item_type          IN  VARCHAR2,
+  p_item_key           IN  VARCHAR2,
+  p_action             IN  VARCHAR2,
+  p_approver_person_id IN  NUMBER,
+  p_comments           IN  VARCHAR2 DEFAULT NULL,
+  x_return_status      OUT VARCHAR2,
+  x_msg_data           OUT VARCHAR2
+);
+
+
+
+  PROCEDURE GetMyRequests (
+    p_emp_num       IN  VARCHAR2 DEFAULT NULL,
+    p_email         IN  VARCHAR2 DEFAULT NULL,
+    p_username      IN  VARCHAR2 DEFAULT NULL,
+    p_request_type  IN  VARCHAR2 DEFAULT 'ALL',
+    p_status_filter IN  VARCHAR2 DEFAULT 'ALL',
+    p_date_from     IN  VARCHAR2 DEFAULT NULL,
+    p_date_to       IN  VARCHAR2 DEFAULT NULL,
+    x_return_status OUT VARCHAR2,
+    x_msg_data      OUT VARCHAR2,
+    p_recordset     OUT SYS_REFCURSOR
+  );
   
+  /* =========================================================================
+     OH-50: AddEmployeeCivilId
+     Description : Adds a new Civil ID (national document) record for an
+                   employee via Oracle HR standard DML workflow:
+                   Validate > FND Init > Derive person_id (FOR UPDATE NOWAIT)
+                   > Duplicate check > HR_PERSON_API.update_person (CORRECTION)
+                   > COMMIT > Audit trail.
+ 
+                   Civil ID is stored in PER_ALL_PEOPLE_F.NATIONAL_IDENTIFIER.
+                   The expiry date is stored in the person DFF
+                   PER_INFORMATION1 (configurable per localization).
+ 
+                   Oracle Standard DML Workflow Steps:
+                   STEP 1  Validate input parameters (fail-fast)
+                   STEP 2  Initialise FND context
+                   STEP 3  Lock & fetch current person row (FOR UPDATE NOWAIT)
+                   STEP 4  Validate Civil ID not already present
+                   STEP 5  Validate Civil ID format / length
+                   STEP 6  Validate expiry date (format + future check)
+                   STEP 7  NVL-merge incoming values over DB values
+                   STEP 8  Call HR_PERSON_API.update_person (p_validate=FALSE)
+                   STEP 9  COMMIT
+                   STEP 10 Populate OUT params and write DBMS_OUTPUT audit
+ 
+     Change History :
+     =========================================================================
+     Author              Version   Dated          Details/Revision
+     =========================================================================
+     Md Sohail Ali       1.0       13.Apr.2026    Initial Creation
+     ========================================================================= */
+  PROCEDURE AddEmployeeCivilId
+  (
+    -- Identification (at least one required)
+    p_emp_num             IN  VARCHAR2 DEFAULT NULL,
+    p_email               IN  VARCHAR2 DEFAULT NULL,
+    -- Civil ID fields
+    p_civil_id            IN  VARCHAR2,                     -- National Identifier
+    p_civil_id_expiry     IN  VARCHAR2 DEFAULT NULL,        -- DD-MON-YYYY
+    -- Standard OUT
+    x_return_status       OUT VARCHAR2,   -- 'S' success  'E' error
+    x_msg_data            OUT VARCHAR2
+  );
+ 
+  /* =========================================================================
+     OH-51: UpdateEmployeeCivilId
+     Description : Updates an existing Civil ID (national document) record
+                   for an employee via Oracle HR standard DML workflow.
+                   Follows the same 10-step pattern as AddEmployeeCivilId
+                   with the additional STEP 4 variant: validates that a
+                   Civil ID is already present before allowing an update,
+                   and prevents a no-op update when the same value is passed.
+ 
+                   Oracle Standard DML Workflow Steps:
+                   STEP 1  Validate input parameters (fail-fast)
+                   STEP 2  Initialise FND context
+                   STEP 3  Lock & fetch current person row (FOR UPDATE NOWAIT)
+                   STEP 4  Validate Civil ID currently exists (must ADD first)
+                   STEP 5  Validate incoming Civil ID differs from current
+                           (prevent no-op update)
+                   STEP 6  Validate new Civil ID format / length
+                   STEP 7  Validate new Civil ID uniqueness (no dup on index)
+                   STEP 8  Validate expiry date (format + future check)
+                   STEP 9  NVL-merge incoming values over DB values
+                   STEP 10 Call HR_PERSON_API.update_person (p_validate=FALSE)
+                   STEP 11 COMMIT
+                   STEP 12 Populate OUT params and write DBMS_OUTPUT audit
+ 
+     Change History :
+     =========================================================================
+     Author              Version   Dated          Details/Revision
+     =========================================================================
+     Md Sohail Ali       1.0       13.Apr.2026    Initial Creation
+     ========================================================================= */
+  PROCEDURE UpdateEmployeeCivilId
+  (
+    -- Identification (at least one required)
+    p_emp_num             IN  VARCHAR2 DEFAULT NULL,
+    p_email               IN  VARCHAR2 DEFAULT NULL,
+    -- Civil ID fields
+    p_new_civil_id        IN  VARCHAR2,                     -- New National Identifier
+    p_civil_id_expiry     IN  VARCHAR2 DEFAULT NULL,        -- DD-MON-YYYY
+    -- Standard OUT
+    x_return_status       OUT VARCHAR2,   -- 'S' success  'E' error
+    x_msg_data            OUT VARCHAR2
+  );
+
                           
 END XXOOREDO_PEOPLE_APPS_UTIL;

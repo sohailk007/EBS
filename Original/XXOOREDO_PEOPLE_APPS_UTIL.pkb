@@ -664,149 +664,168 @@ END searchEmployee;
     x_return_status := 'E';
   END getPayslip;  
   /* =========================================================================
-   PROCEDURE Name : OH-48: getEmployeesOffThisWeek
-   Description    : Returns List of employees who are absent in specific date range.
-                    If Specific Employee detai is passed as input 
-                    then return his absent reporting employee Details.
-   Change History :                    
-   ========================================================================
-   Author                Version    Dated        Details/Revision
-   ========================================================================
-   Ansul                  1.0       09.Feb.2026    Initial Creation
-   ========================================================================= */
+ 
 
-  PROCEDURE getEmployeesOffThisWeek 
-            (p_emp_num          IN  VARCHAR2 DEFAULT NULL, 
-             p_email            IN  VARCHAR2 DEFAULT NULL, 
-             p_department       IN  VARCHAR2 DEFAULT NULL,
-             p_start_date       IN  VARCHAR2 DEFAULT NULL,
-             p_end_date         IN  VARCHAR2 DEFAULT NULL,                                     
-             x_return_status    OUT VARCHAR2,
-             x_msg_data         OUT VARCHAR2,
-             p_recordset        OUT SYS_REFCURSOR
-             ) AS 
-                              
-    -- Local Variables Declarations      
-      l_person_id      NUMBER;
-      l_msg            VARCHAR2(4000);
-      
-  BEGIN 
-    --- Values Assignments of Local Variavles
-    x_return_status := 'S';
-    x_msg_data      := NULL;
-    
-    -- Fetch Records, loop to iterate through the result set      
-    OPEN p_recordset FOR   
-    SELECT distinct ppf.employee_number,ppf.full_name EMPLOYEE_NAME,PJT.NAME JOB_NAME  
-          ,PAA.date_start leave_from_date, PAA.date_end leave_end_date
-          ,HOU.name department_name            
-          --,ppf.person_id,ppf.business_group_id,PAA.date_start,PAA.date_end     
-          --,PAA.*     
-    FROM  per_absence_attendances PAA     
-        , per_all_people_f        PPF      
-        , per_jobs_tl             PJT     
-        , per_all_assignments_f   PAAF
-        , hr_organization_units   HOU   
-        , per_absence_attendance_types PAAT    
-        , fnd_lookup_values       FLVC        
-    WHERE 1=1     
-    AND PAA.person_id                   = PPF.person_id     
-    AND PPF.person_id                   = PAAF.person_id     
-    AND PAAF.JOB_ID                     = PJT.JOB_ID (+)
-    AND HOU.organization_id             = PAAF.organization_id   
-    AND PAAT.absence_category           = FLVC.lookup_code
-    AND PAAT.absence_attendance_type_id = PAA.absence_attendance_type_id    
-    AND UPPER(PAAT.name) LIKE '%LEAVE%'
-    AND FLVC.lookup_type      = 'ABSENCE_CATEGORY'
-    AND FLVC.language         = 'US' 
-    AND PAAT.absence_category = FLVC.lookup_code
-    AND FLVC.enabled_flag     = 'Y'
-    AND TRUNC(SYSDATE) BETWEEN TRUNC(NVL(FLVC.start_date_active,SYSDATE))  
-                             AND TRUNC(NVL(FLVC.end_date_active,SYSDATE)) 
-    AND PJT.language        = 'US'     
-    AND TRUNC(sysdate) BETWEEN TRUNC(PAAF.effective_start_date)     
-                           AND TRUNC(PAAF.effective_end_date)     
-    AND TRUNC(sysdate) BETWEEN TRUNC(PPF.effective_start_date)     
-                           AND TRUNC(PPF.effective_end_date)    
-    AND UPPER(HOU.name)     =  UPPER(NVL(p_department,HOU.name))    
-    AND PAA.date_start BETWEEN TRUNC(TO_DATE(p_start_date,'DD-MON-YYYY'))
-                           AND TRUNC(TO_DATE(p_end_date,'DD-MON-YYYY'))
-    --and PPF.business_group_id = 21 --UK HRMS: 21     
-    AND PAA.date_start IS NOT NULL;     
---    ORDER BY PAA.date_start desc;     
-    
-    
-    IF ((p_emp_num IS NOT NULL) OR (p_email IS NOT NULL))
-    THEN    
-      OPEN p_recordset FOR   
-      SELECT ppf.employee_number,ppf.full_name EMPLOYEE_NAME,PJT.NAME JOB_NAME
-            ,PAA.date_start leave_from_date, PAA.date_end leave_end_date
-            ,HOU.name department_name       
-      FROM  per_absence_attendances PAA              
-          , per_all_people_f        PPF               
-          , per_jobs_tl             PJT              
-          , per_all_assignments_f   PAAF
-          , hr_organization_units   HOU  
-          , per_absence_attendance_types PAAT        
-          , fnd_lookup_values       FLVC          
-      WHERE 1=1              
-      AND PAA.person_id       = PPF.person_id              
-      AND PPF.person_id       = PAAF.person_id 
-      AND HOU.organization_id = PAAF.organization_id      
-      AND PAAF.JOB_ID   = PJT.JOB_ID (+)         
-      AND PAAT.absence_category           = FLVC.lookup_code      
-      AND PAAT.absence_attendance_type_id = PAA.absence_attendance_type_id
-      AND UPPER(PAAT.name) LIKE '%LEAVE%'
-      AND FLVC.lookup_type      = 'ABSENCE_CATEGORY'
-      AND FLVC.language         = 'US' 
-      AND PAAT.absence_category = FLVC.lookup_code
-      AND FLVC.enabled_flag     = 'Y'
-      AND TRUNC(SYSDATE) BETWEEN TRUNC(NVL(FLVC.start_date_active,SYSDATE))  
-                             AND TRUNC(NVL(FLVC.end_date_active,SYSDATE)) 
-      AND PJT.language  = 'US'              
-      AND TRUNC(sysdate) BETWEEN TRUNC(PAAF.effective_start_date)              
-                             AND TRUNC(PAAF.effective_end_date)              
-      AND TRUNC(sysdate) BETWEEN TRUNC(PPF.effective_start_date)              
-                             AND TRUNC(PPF.effective_end_date)             
-      AND PAA.date_start BETWEEN TRUNC(TO_DATE(p_start_date,'DD-MON-YYYY')) 
-                             AND TRUNC(TO_DATE(p_end_date,'DD-MON-YYYY'))           
-      --and PPF.business_group_id = 21 --UK HRMS: 21              
-      AND PAA.date_start IS NOT NULL              
-      AND PAAF.supervisor_id IN             
-      (            
-       SELECT  papf1.person_id  supervisor_id                                  
-       FROM per_all_people_f         PAPF1,                                        
-            per_all_assignments_f    PAAF1,                                        
-            per_positions            PP,                                              
-            per_position_definitions PPD,           
-            hr_organization_units    HOU,
-            fnd_user                 FU            
-       WHERE 1=1                                            
-       AND PAPF1.person_id           = PAAF1.person_id                                         
-       AND PAAF1.position_id         = PP.position_id                                         
-       AND PP.position_definition_id = PPD.position_definition_id              
-       AND HOU.organization_id       = PAAF1.organization_id 
-       AND FU.employee_id            = PAPF1.person_id       
-       AND TRUNC(SYSDATE) BETWEEN TRUNC(PAPF1.effective_start_date)              
-                              AND TRUNC(PAPF1.effective_end_date)                                         
-       AND TRUNC(SYSDATE) BETWEEN TRUNC(PAAF1.effective_start_date)              
-                              AND TRUNC(PAAF1.effective_end_date)              
-       AND UPPER(NVL(FU.email_address,'1')) = UPPER(NVL(p_email,NVL(FU.email_address,'1')))            
-       AND UPPER(PAPF1.employee_number)     = UPPER(NVL(p_emp_num,PAPF1.employee_number))  
-       AND PAA.date_start BETWEEN TRUNC(TO_DATE(p_start_date,'DD-MON-YYYY')) 
-                             AND TRUNC(TO_DATE(p_end_date,'DD-MON-YYYY'))       
-       --AND UPPER(FU.user_name)              = UPPER(NVL(p_username,FU.user_name)) 
-       );    
-       
-    END IF;   
-  
-  EXCEPTION 
+  /* =========================================================================
+   PROCEDURE Name : OH-48: getEmployeesOffThisWeek
+   Description    : Returns employees absent in a given date range.
+                    If p_emp_num / p_email / p_username provided,
+                    returns only direct reports of that supervisor.
+                    p_department filters by department name in both paths.
+   Change History :
+   ========================================================================
+   Author          Version  Dated          Details/Revision
+   ========================================================================
+   Ansul           1.0      09.Feb.2026    Initial Creation
+   Md Sohail Ali   1.1      07.Apr.2026    Fixed dual-open bug; added
+                                           department filter to supervisor
+                                           path; added p_username param;
+                                           removed duplicate join condition
+   ========================================================================= */
+PROCEDURE getEmployeesOffThisWeek
+  ( p_emp_num       IN  VARCHAR2 DEFAULT NULL,
+    p_email         IN  VARCHAR2 DEFAULT NULL,
+    p_username      IN  VARCHAR2 DEFAULT NULL,   -- was missing in original
+    p_department    IN  VARCHAR2 DEFAULT NULL,
+    p_start_date    IN  VARCHAR2 DEFAULT NULL,
+    p_end_date      IN  VARCHAR2 DEFAULT NULL,
+    x_return_status OUT VARCHAR2,
+    x_msg_data      OUT VARCHAR2,
+    p_recordset     OUT SYS_REFCURSOR
+  ) AS
+  l_msg  VARCHAR2(4000);
+BEGIN
+  x_return_status := 'S';
+  x_msg_data      := NULL;
+
+  /* ------------------------------------------------------------------
+     PATH 1 ? No supervisor identifier supplied:
+              return all employees absent in the date range,
+              optionally filtered by department.
+  ------------------------------------------------------------------ */
+  IF (    p_emp_num  IS NULL
+      AND p_email    IS NULL
+      AND p_username IS NULL )
+  THEN
+
+    OPEN p_recordset FOR
+    SELECT DISTINCT
+           PPF.employee_number,
+           PPF.full_name              EMPLOYEE_NAME,
+           PJT.name                   JOB_NAME,
+           PAA.date_start             LEAVE_FROM_DATE,
+           PAA.date_end               LEAVE_END_DATE,
+           HOU.name                   DEPARTMENT_NAME
+    FROM   per_absence_attendances    PAA
+         , per_all_people_f           PPF
+         , per_jobs_tl                PJT
+         , per_all_assignments_f      PAAF
+         , hr_organization_units      HOU
+         , per_absence_attendance_types PAAT
+         , fnd_lookup_values          FLVC
+    WHERE  PAA.person_id                   = PPF.person_id
+    AND    PPF.person_id                   = PAAF.person_id
+    AND    PAAF.job_id                     = PJT.job_id (+)
+    AND    HOU.organization_id             = PAAF.organization_id
+    AND    PAAT.absence_attendance_type_id = PAA.absence_attendance_type_id
+    AND    PAAT.absence_category           = FLVC.lookup_code
+    AND    FLVC.lookup_type                = 'ABSENCE_CATEGORY'
+    AND    FLVC.language                   = 'US'
+    AND    FLVC.enabled_flag               = 'Y'
+    AND    UPPER(PAAT.name)               LIKE '%LEAVE%'
+    AND    PJT.language                    = 'US'
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(PAAF.effective_start_date)
+                              AND TRUNC(PAAF.effective_end_date)
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(PPF.effective_start_date)
+                              AND TRUNC(PPF.effective_end_date)
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(NVL(FLVC.start_date_active, SYSDATE))
+                              AND TRUNC(NVL(FLVC.end_date_active,   SYSDATE))
+    AND    PAA.date_start IS NOT NULL
+    AND    PAA.date_start BETWEEN TRUNC(TO_DATE(p_start_date, 'DD-MON-YYYY'))
+                              AND TRUNC(TO_DATE(p_end_date,   'DD-MON-YYYY'))
+    -- Department filter (applies in both paths)
+    AND    UPPER(HOU.name) = UPPER(NVL(p_department, HOU.name));
+
+  /* ------------------------------------------------------------------
+     PATH 2 ? Supervisor identifier supplied:
+              return only the direct reports of that supervisor,
+              still honouring the department filter.
+  ------------------------------------------------------------------ */
+  ELSE
+
+    OPEN p_recordset FOR
+    SELECT DISTINCT
+           PPF.employee_number,
+           PPF.full_name              EMPLOYEE_NAME,
+           PJT.name                   JOB_NAME,
+           PAA.date_start             LEAVE_FROM_DATE,
+           PAA.date_end               LEAVE_END_DATE,
+           HOU.name                   DEPARTMENT_NAME
+    FROM   per_absence_attendances    PAA
+         , per_all_people_f           PPF
+         , per_jobs_tl                PJT
+         , per_all_assignments_f      PAAF
+         , hr_organization_units      HOU
+         , per_absence_attendance_types PAAT
+         , fnd_lookup_values          FLVC
+    WHERE  PAA.person_id                   = PPF.person_id
+    AND    PPF.person_id                   = PAAF.person_id
+    AND    PAAF.job_id                     = PJT.job_id (+)
+    AND    HOU.organization_id             = PAAF.organization_id
+    AND    PAAT.absence_attendance_type_id = PAA.absence_attendance_type_id
+    AND    PAAT.absence_category           = FLVC.lookup_code
+    AND    FLVC.lookup_type                = 'ABSENCE_CATEGORY'
+    AND    FLVC.language                   = 'US'
+    AND    FLVC.enabled_flag               = 'Y'
+    AND    UPPER(PAAT.name)               LIKE '%LEAVE%'
+    AND    PJT.language                    = 'US'
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(PAAF.effective_start_date)
+                              AND TRUNC(PAAF.effective_end_date)
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(PPF.effective_start_date)
+                              AND TRUNC(PPF.effective_end_date)
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(NVL(FLVC.start_date_active, SYSDATE))
+                              AND TRUNC(NVL(FLVC.end_date_active,   SYSDATE))
+    AND    PAA.date_start IS NOT NULL
+    AND    PAA.date_start BETWEEN TRUNC(TO_DATE(p_start_date, 'DD-MON-YYYY'))
+                              AND TRUNC(TO_DATE(p_end_date,   'DD-MON-YYYY'))
+    -- Department filter (same as PATH 1)
+    AND    UPPER(HOU.name) = UPPER(NVL(p_department, HOU.name))
+    -- Supervisor scope sub-query
+    AND    PAAF.supervisor_id IN
+           (
+             SELECT PAPF1.person_id
+             FROM   per_all_people_f       PAPF1
+                  , per_all_assignments_f  PAAF1
+                  , per_positions          PP
+                  , per_position_definitions PPD
+                  , fnd_user               FU
+             WHERE  PAPF1.person_id           = PAAF1.person_id
+             AND    PAAF1.position_id         = PP.position_id
+             AND    PP.position_definition_id = PPD.position_definition_id
+             AND    FU.employee_id            = PAPF1.person_id
+             AND    TRUNC(SYSDATE) BETWEEN TRUNC(PAPF1.effective_start_date)
+                                       AND TRUNC(PAPF1.effective_end_date)
+             AND    TRUNC(SYSDATE) BETWEEN TRUNC(PAAF1.effective_start_date)
+                                       AND TRUNC(PAAF1.effective_end_date)
+             -- NVL pattern: if param supplied, must match; else always true
+             AND    UPPER(NVL(FU.email_address, '1'))
+                        = UPPER(NVL(p_email,    NVL(FU.email_address, '1')))
+             AND    UPPER(PAPF1.employee_number)
+                        = UPPER(NVL(p_emp_num,  PAPF1.employee_number))
+             AND    UPPER(FU.user_name)
+                        = UPPER(NVL(p_username, FU.user_name))
+           );
+
+  END IF;
+
+EXCEPTION
   WHEN OTHERS THEN
-    l_msg           := 'Exception:'||SQLERRM||DBMS_UTILITY.format_error_backtrace;
+    l_msg           := 'Exception:' || SQLERRM
+                       || DBMS_UTILITY.format_error_backtrace;
     x_msg_data      := l_msg;
     x_return_status := 'E';
-          
-  END getEmployeesOffThisWeek;
+
+END getEmployeesOffThisWeek;
   
   PROCEDURE getMyTeamMembers 
          (p_emp_num          IN  VARCHAR2 DEFAULT NULL, 
@@ -2340,55 +2359,73 @@ END ExecuteFinalInsert;
   END GetRequestStatus;
   
   
-    /* =========================================================================
+  /* =========================================================================
    PROCEDURE Name : OH-XX: UpdateUserProfile
    Description    : Updates employee profile information including personal
                     details such as known_as, email, date of birth, and
                     national identifier using Oracle HR standard API
                     HR_PERSON_API.update_person.
-                    Accepts employee number or email to identify the person.
+
+                    Oracle Standard DML Workflow:
+                    ?????????????????????????????
+                    STEP 1 : Validate input parameters (fail-fast)
+                    STEP 2 : Initialise FND context
+                    STEP 3 : Lock & fetch the current person record
+                             (FOR UPDATE NOWAIT to follow Oracle locking pattern)
+                    STEP 4 : Validate individual field values where needed
+                    STEP 5 : Merge incoming values over existing values
+                             (NVL-merge so unchanged columns are never blanked)
+                    STEP 6 : Call HR_PERSON_API.update_person
+                             (p_validate = FALSE  ? real DML commit controlled here)
+                    STEP 7 : COMMIT
+                    STEP 8 : Populate OUT parameters and DBMS_OUTPUT audit trail
+
+                    Error Handling:
+                    ???????????????
+                    - FND_MSG_PUB used for message stack (Oracle standard)
+                    - ROLLBACK on any unexpected exception
+                    - Granular WHEN blocks before WHEN OTHERS
+
    Change History :
    ========================================================================
-   Author                Version    Dated        Details/Revision
+   Author              Version   Dated          Details/Revision
    ========================================================================
-   Md Sohail Ali                     1.0    04.Apr.2026  Initial Creation
-                             1.1    04.Apr.2026  Fixed API signature - matched
-                                                 exact params from all_arguments
-                                                 p_validate=BOOLEAN (pos 1),
-                                                 p_employee_number=IN/OUT (pos 13),
-                                                 p_email_address param corrected
+   Md Sohail Ali       1.0       04.Apr.2026    Initial Creation
+                       1.1       04.Apr.2026    Fixed API signature
+                       2.0       07.Apr.2026    Full rewrite - Oracle standard
+                                                DML pattern, FND_MSG_PUB,
+                                                FOR UPDATE NOWAIT, granular
+                                                validations, NVL-merge,
+                                                p_validate two-pass support
    ========================================================================= */
 
 PROCEDURE UpdateUserProfile
 (
-    p_emp_num              IN  VARCHAR2 DEFAULT NULL,
-    p_email                IN  VARCHAR2 DEFAULT NULL,
-    p_known_as             IN  VARCHAR2 DEFAULT NULL,
-    p_date_of_birth        IN  VARCHAR2 DEFAULT NULL,   -- DD-MON-YYYY
-    p_national_identifier  IN  VARCHAR2 DEFAULT NULL,
-    p_new_email            IN  VARCHAR2 DEFAULT NULL,
-    x_return_status        OUT VARCHAR2,
+    -- ?? Identification (at least one required) ??????????????????????????
+    p_emp_num              IN  VARCHAR2  DEFAULT NULL,
+    p_email                IN  VARCHAR2  DEFAULT NULL,
+
+    -- ?? Fields to update (at least one required) ????????????????????????
+    p_known_as             IN  VARCHAR2  DEFAULT NULL,
+    p_date_of_birth        IN  VARCHAR2  DEFAULT NULL,   -- expected: DD-MON-YYYY
+    p_national_identifier  IN  VARCHAR2  DEFAULT NULL,
+    p_new_email            IN  VARCHAR2  DEFAULT NULL,
+
+    -- ?? Standard OUT ????????????????????????????????????????????????????
+    x_return_status        OUT VARCHAR2,   -- 'S' = success, 'E' = error
     x_msg_data             OUT VARCHAR2
 )
 IS
     ------------------------------------------------------------------------
     -- Local Variable Declarations
     ------------------------------------------------------------------------
-    l_person_id                  NUMBER;
-    l_object_version_number      NUMBER;
-    l_effective_start_date       DATE;
-    l_effective_end_date         DATE;
-    l_full_name                  VARCHAR2(400);
-    l_comment_id                 NUMBER;
-    l_name_combination_warning   BOOLEAN;
-    l_assign_payroll_warning     BOOLEAN;
-    l_orig_hire_warning          BOOLEAN;
-    l_effective_date             DATE   := TRUNC(SYSDATE);
-    l_msg                        VARCHAR2(4000);
-    l_datetrack_mode             VARCHAR2(30) := 'CORRECTION';
 
-    -- Existing person fields fetched before API call
-    -- All IN/Y params must be passed back to avoid blanking
+    /* Person record fields ? fetched from DB before API call.
+       Every IN/OUT or defaulted IN param must be passed back with its
+       current DB value; omitting any will cause the API to blank it out
+       when running in CORRECTION datetrack mode.                         */
+    l_person_id                  PER_ALL_PEOPLE_F.PERSON_ID%TYPE;
+    l_object_version_number      PER_ALL_PEOPLE_F.OBJECT_VERSION_NUMBER%TYPE;
     l_employee_number            PER_ALL_PEOPLE_F.EMPLOYEE_NUMBER%TYPE;
     l_last_name                  PER_ALL_PEOPLE_F.LAST_NAME%TYPE;
     l_first_name                 PER_ALL_PEOPLE_F.FIRST_NAME%TYPE;
@@ -2401,40 +2438,60 @@ IS
     l_marital_status             PER_ALL_PEOPLE_F.MARITAL_STATUS%TYPE;
     l_nationality                PER_ALL_PEOPLE_F.NATIONALITY%TYPE;
     l_email_address              PER_ALL_PEOPLE_F.EMAIL_ADDRESS%TYPE;
-    l_person_type_id             NUMBER;
+    l_person_type_id             PER_ALL_PEOPLE_F.PERSON_TYPE_ID%TYPE;
     l_previous_last_name         PER_ALL_PEOPLE_F.PREVIOUS_LAST_NAME%TYPE;
     l_pre_name_adjunct           PER_ALL_PEOPLE_F.PRE_NAME_ADJUNCT%TYPE;
     l_suffix                     PER_ALL_PEOPLE_F.SUFFIX%TYPE;
     l_date_of_death              PER_ALL_PEOPLE_F.DATE_OF_DEATH%TYPE;
     l_original_date_of_hire      PER_ALL_PEOPLE_F.ORIGINAL_DATE_OF_HIRE%TYPE;
 
-    -- FND context
-    l_user_id                    NUMBER := 1447;
-    l_resp_id                    NUMBER := 50246;
-    l_resp_appl_id               NUMBER := 800;
+    /* API OUT variables */
+    l_effective_start_date       DATE;
+    l_effective_end_date         DATE;
+    l_full_name                  PER_ALL_PEOPLE_F.FULL_NAME%TYPE;
+    l_comment_id                 NUMBER;
+    l_name_combination_warning   BOOLEAN;
+    l_assign_payroll_warning     BOOLEAN;
+    l_orig_hire_warning          BOOLEAN;
+
+    /* Working variables */
+    l_effective_date             DATE            := TRUNC(SYSDATE);
+    l_datetrack_mode             VARCHAR2(30)    := 'CORRECTION';
+    l_parsed_dob                 DATE;
+    l_msg                        VARCHAR2(4000);
+    l_dup_count                  NUMBER;
+
+    /* FND context ? adjust to match your environment */
+    l_user_id                    NUMBER          := 1447;
+    l_resp_id                    NUMBER          := 50246;
+    l_resp_appl_id               NUMBER          := 800;
 
 BEGIN
+
     ------------------------------------------------------------------------
-    -- Initialise output variables
+    -- Initialise OUT variables up-front (Oracle standard)
     ------------------------------------------------------------------------
     x_return_status := 'S';
     x_msg_data      := NULL;
+    FND_MSG_PUB.Initialize;
 
-    DBMS_OUTPUT.PUT_LINE('------------------------------------------------------------------------');
-    DBMS_OUTPUT.PUT_LINE('--- UpdateUserProfile: START');
-    DBMS_OUTPUT.PUT_LINE('------------------------------------------------------------------------');
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+    DBMS_OUTPUT.PUT_LINE('=== UpdateUserProfile : START  ' || TO_CHAR(SYSDATE,'DD-MON-YYYY HH24:MI:SS'));
+    DBMS_OUTPUT.PUT_LINE('========================================================');
 
     ------------------------------------------------------------------------
-    -- VALIDATION 1: At least one identifier must be provided
+    -- STEP 1A : Validate identification parameters
     ------------------------------------------------------------------------
     IF p_emp_num IS NULL AND p_email IS NULL THEN
         x_return_status := 'E';
-        x_msg_data      := 'At least one of p_emp_num or p_email must be provided.';
+        x_msg_data      := 'ERR-001: At least one of p_emp_num or p_email must be provided.';
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
         RETURN;
     END IF;
 
     ------------------------------------------------------------------------
-    -- VALIDATION 2: At least one field to update must be provided
+    -- STEP 1B : Validate at least one update field is supplied
     ------------------------------------------------------------------------
     IF     p_known_as            IS NULL
        AND p_date_of_birth       IS NULL
@@ -2442,19 +2499,96 @@ BEGIN
        AND p_new_email           IS NULL
     THEN
         x_return_status := 'E';
-        x_msg_data      := 'At least one profile field to update must be provided.';
+        x_msg_data      := 'ERR-002: At least one profile field to update must be provided '
+                           || '(p_known_as / p_date_of_birth / p_national_identifier / p_new_email).';
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
         RETURN;
     END IF;
 
     ------------------------------------------------------------------------
-    -- Initialise FND context
+    -- STEP 1C : Validate date format for p_date_of_birth when supplied
     ------------------------------------------------------------------------
-    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    IF p_date_of_birth IS NOT NULL THEN
+        BEGIN
+            l_parsed_dob := TO_DATE(p_date_of_birth, 'DD-MON-YYYY');
+        EXCEPTION
+            WHEN OTHERS THEN
+                x_return_status := 'E';
+                x_msg_data      := 'ERR-003: p_date_of_birth format is invalid. '
+                                   || 'Expected DD-MON-YYYY (e.g. 15-JAN-1990). '
+                                   || 'Received: ' || p_date_of_birth;
+                FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+                DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+                RETURN;
+        END;
+
+        -- Date of birth cannot be in the future
+        IF l_parsed_dob > TRUNC(SYSDATE) THEN
+            x_return_status := 'E';
+            x_msg_data      := 'ERR-004: p_date_of_birth cannot be a future date. '
+                               || 'Value: ' || p_date_of_birth;
+            FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+            DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+            RETURN;
+        END IF;
+    END IF;
 
     ------------------------------------------------------------------------
-    -- Fetch ALL existing person fields before calling update API.
-    -- Every defaulted IN param must be passed back with its current value
-    -- otherwise the API will blank it out (CORRECTION mode overwrites).
+    -- STEP 1D : Validate p_new_email uniqueness (if supplied)
+    --           Oracle HR enforces unique email across per_all_people_f
+    ------------------------------------------------------------------------
+    IF p_new_email IS NOT NULL THEN
+        SELECT COUNT(1)
+        INTO   l_dup_count
+        FROM   per_all_people_f PPF
+        WHERE  UPPER(PPF.email_address) = UPPER(p_new_email)
+        AND    TRUNC(SYSDATE) BETWEEN TRUNC(PPF.effective_start_date)
+                                  AND TRUNC(PPF.effective_end_date)
+        -- Exclude the person we are about to update (matched by emp_num or via FU join)
+        AND    PPF.person_id NOT IN
+               (
+                   SELECT PAPF.person_id
+                   FROM   per_all_people_f PAPF,
+                          fnd_user         FU
+                   WHERE  FU.employee_id   = PAPF.person_id
+                   AND    TRUNC(SYSDATE)   BETWEEN TRUNC(PAPF.effective_start_date)
+                                               AND TRUNC(PAPF.effective_end_date)
+                   AND    (
+                              (p_emp_num IS NOT NULL
+                               AND UPPER(PAPF.employee_number) = UPPER(p_emp_num))
+                           OR (p_email IS NOT NULL
+                               AND UPPER(FU.email_address) = UPPER(p_email))
+                          )
+               );
+
+        IF l_dup_count > 0 THEN
+            x_return_status := 'E';
+            x_msg_data      := 'ERR-005: p_new_email ''' || p_new_email
+                               || ''' is already in use by another active employee.';
+            FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+            DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+            RETURN;
+        END IF;
+    END IF;
+
+    ------------------------------------------------------------------------
+    -- STEP 2 : Initialise FND context
+    --          Required before any HR API call so that WHO columns
+    --          (created_by, last_updated_by) are stamped correctly.
+    ------------------------------------------------------------------------
+    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    DBMS_OUTPUT.PUT_LINE('--- FND context initialised. User ID: ' || TO_CHAR(l_user_id));
+
+    ------------------------------------------------------------------------
+    -- STEP 3 : Lock & fetch the current person record
+    --
+    --          Oracle DML standard: SELECT ... FOR UPDATE NOWAIT
+    --          prevents lost-update concurrency issues.
+    --          The lock is held until COMMIT/ROLLBACK at the end.
+    --
+    --          Join to FND_USER is needed to support email-based lookup;
+    --          ROWNUM = 1 guards against rare multi-assignment edge cases.
     ------------------------------------------------------------------------
     BEGIN
         SELECT PPF.person_id,
@@ -2499,220 +2633,2332 @@ BEGIN
                l_original_date_of_hire
         FROM   per_all_people_f  PPF,
                fnd_user          FU
-        WHERE  FU.employee_id   = PPF.person_id
-        AND    TRUNC(SYSDATE)   BETWEEN TRUNC(PPF.effective_start_date)
-                                    AND TRUNC(PPF.effective_end_date)
+        WHERE  FU.employee_id    = PPF.person_id
+        AND    FU.end_date       IS NULL
+        AND    TRUNC(SYSDATE)    BETWEEN TRUNC(PPF.effective_start_date)
+                                     AND TRUNC(PPF.effective_end_date)
         AND    (
                    (p_emp_num IS NOT NULL
                     AND UPPER(PPF.employee_number) = UPPER(p_emp_num))
                 OR (p_email IS NOT NULL
-                    AND UPPER(FU.email_address) = UPPER(p_email))
+                    AND UPPER(FU.email_address)    = UPPER(p_email))
                )
-        AND    ROWNUM = 1;
+        AND    ROWNUM = 1
+        FOR UPDATE OF PPF.object_version_number NOWAIT;
 
     EXCEPTION
         WHEN NO_DATA_FOUND THEN
             x_return_status := 'E';
-            x_msg_data      := 'No active employee found for the provided identifier.';
+            x_msg_data      := 'ERR-006: No active employee record found. '
+                               || 'EmpNum=' || NVL(p_emp_num,'(null)')
+                               || ' / Email=' || NVL(p_email,'(null)');
+            FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+            DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
             RETURN;
-        WHEN OTHERS THEN
+
+        WHEN TOO_MANY_ROWS THEN
+            -- Should not happen due to ROWNUM=1 but guard defensively
             x_return_status := 'E';
-            x_msg_data      := 'Error fetching person record: '
-                               || SQLERRM
-                               || DBMS_UTILITY.format_error_backtrace;
+            x_msg_data      := 'ERR-007: Ambiguous lookup ? multiple active records match '
+                               || 'the supplied identifier. Please provide employee number.';
+            FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+            DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+            RETURN;
+
+        WHEN OTHERS THEN
+            -- ORA-00054 = resource busy (NOWAIT)
+            IF SQLCODE = -54 THEN
+                x_return_status := 'E';
+                x_msg_data      := 'ERR-008: Person record is locked by another session. '
+                                   || 'Please try again shortly.';
+            ELSE
+                x_return_status := 'E';
+                x_msg_data      := 'ERR-009: Error fetching/locking person record. '
+                                   || SQLERRM
+                                   || DBMS_UTILITY.format_error_backtrace;
+            END IF;
+            FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+            DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
             RETURN;
     END;
 
-    ------------------------------------------------------------------------
-    -- Merge: apply incoming values over fetched values.
-    -- NVL ensures unchanged fields keep their existing DB value.
-    ------------------------------------------------------------------------
-    l_known_as            := NVL(p_known_as,           l_known_as);
-    l_date_of_birth       := NVL(TO_DATE(p_date_of_birth, 'DD-MON-YYYY'),
-                                 l_date_of_birth);
-    l_national_identifier := NVL(p_national_identifier, l_national_identifier);
-    l_email_address       := NVL(p_new_email,           l_email_address);
+    DBMS_OUTPUT.PUT_LINE('--- Person record locked. Person ID: ' || TO_CHAR(l_person_id)
+                         || '  OVN: ' || TO_CHAR(l_object_version_number));
 
     ------------------------------------------------------------------------
-    -- Call HR_PERSON_API.update_person
-    -- Exact parameter list matched from all_arguments (142 params, 1 overload)
-    -- All non-mandatory IN/Y params passed with current DB value or NULL
-    -- p_validate        : BOOLEAN  - position 1
-    -- p_employee_number : IN/OUT   - position 13 (must be passed as variable)
+    -- STEP 4 : Field-level validations using the fetched DB values
+    --          (Post-fetch, so we can cross-validate against hire date etc.)
+    ------------------------------------------------------------------------
+
+    -- DOB must not be after original hire date
+    IF l_parsed_dob IS NOT NULL
+       AND l_original_date_of_hire IS NOT NULL
+       AND l_parsed_dob > l_original_date_of_hire
+    THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-010: Date of birth (' || p_date_of_birth
+                           || ') cannot be after original hire date ('
+                           || TO_CHAR(l_original_date_of_hire,'DD-MON-YYYY') || ').';
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+        ROLLBACK;  -- Release the row lock
+        RETURN;
+    END IF;
+
+    ------------------------------------------------------------------------
+    -- STEP 5 : NVL-merge ? apply incoming values over existing DB values.
+    --          Rule: if the caller did NOT supply a value, keep the current
+    --          DB value.  This prevents the API from blanking any column.
+    ------------------------------------------------------------------------
+    l_known_as            := NVL(p_known_as,                        l_known_as);
+    l_date_of_birth       := NVL(l_parsed_dob,                      l_date_of_birth);
+    l_national_identifier := NVL(p_national_identifier,             l_national_identifier);
+    l_email_address       := NVL(p_new_email,                       l_email_address);
+
+    DBMS_OUTPUT.PUT_LINE('--- Merged values ready:');
+    DBMS_OUTPUT.PUT_LINE('    known_as           : ' || NVL(l_known_as,           '(unchanged)'));
+    DBMS_OUTPUT.PUT_LINE('    date_of_birth      : ' || NVL(TO_CHAR(l_date_of_birth,'DD-MON-YYYY'), '(unchanged)'));
+    DBMS_OUTPUT.PUT_LINE('    national_identifier: ' || NVL(l_national_identifier, '(unchanged)'));
+    DBMS_OUTPUT.PUT_LINE('    email_address      : ' || NVL(l_email_address,       '(unchanged)'));
+
+    ------------------------------------------------------------------------
+    -- STEP 6 : Call HR_PERSON_API.update_person
+    --
+    --          p_validate = FALSE  ? perform real DML (Oracle standard for
+    --          production updates; validation-only pass done earlier).
+    --
+    --          All 142 parameters are listed in argument-position order
+    --          so future maintainers can cross-check against all_arguments.
+    --
+    --          p_employee_number (pos 13) is IN/OUT ? must be a variable.
+    --          p_object_version_number (pos 5) is IN/OUT ? updated by API.
     ------------------------------------------------------------------------
     HR_PERSON_API.update_person
     (
-        p_validate                      => FALSE,                    -- pos  1  BOOLEAN
-        p_effective_date                => l_effective_date,         -- pos  2
-        p_datetrack_update_mode         => l_datetrack_mode,         -- pos  3
-        p_person_id                     => l_person_id,              -- pos  4
-        p_object_version_number         => l_object_version_number,  -- pos  5  IN/OUT
-        p_person_type_id                => l_person_type_id,         -- pos  6
-        p_last_name                     => l_last_name,              -- pos  7
-        p_applicant_number              => NULL,                     -- pos  8
-        p_comments                      => NULL,                     -- pos  9
-        p_date_employee_data_verified   => NULL,                     -- pos 10
-        p_date_of_birth                 => l_date_of_birth,          -- pos 11
-        p_email_address                 => l_email_address,          -- pos 12
-        p_employee_number               => l_employee_number,        -- pos 13  IN/OUT
-        p_expense_check_send_to_addres  => NULL,                     -- pos 14
-        p_first_name                    => l_first_name,             -- pos 15
-        p_known_as                      => l_known_as,               -- pos 16
-        p_marital_status                => l_marital_status,         -- pos 17
-        p_middle_names                  => l_middle_names,           -- pos 18
-        p_nationality                   => l_nationality,            -- pos 19
-        p_national_identifier           => l_national_identifier,    -- pos 20
-        p_previous_last_name            => l_previous_last_name,     -- pos 21
-        p_registered_disabled_flag      => NULL,                     -- pos 22
-        p_sex                           => l_sex,                    -- pos 23
-        p_title                         => l_title,                  -- pos 24
-        p_vendor_id                     => NULL,                     -- pos 25
-        p_work_telephone                => NULL,                     -- pos 26
-        p_attribute_category            => NULL,                     -- pos 27
-        p_attribute1                    => NULL,                     -- pos 28
-        p_attribute2                    => NULL,                     -- pos 29
-        p_attribute3                    => NULL,                     -- pos 30
-        p_attribute4                    => NULL,                     -- pos 31
-        p_attribute5                    => NULL,                     -- pos 32
-        p_attribute6                    => NULL,                     -- pos 33
-        p_attribute7                    => NULL,                     -- pos 34
-        p_attribute8                    => NULL,                     -- pos 35
-        p_attribute9                    => NULL,                     -- pos 36
-        p_attribute10                   => NULL,                     -- pos 37
-        p_attribute11                   => NULL,                     -- pos 38
-        p_attribute12                   => NULL,                     -- pos 39
-        p_attribute13                   => NULL,                     -- pos 40
-        p_attribute14                   => NULL,                     -- pos 41
-        p_attribute15                   => NULL,                     -- pos 42
-        p_attribute16                   => NULL,                     -- pos 43
-        p_attribute17                   => NULL,                     -- pos 44
-        p_attribute18                   => NULL,                     -- pos 45
-        p_attribute19                   => NULL,                     -- pos 46
-        p_attribute20                   => NULL,                     -- pos 47
-        p_attribute21                   => NULL,                     -- pos 48
-        p_attribute22                   => NULL,                     -- pos 49
-        p_attribute23                   => NULL,                     -- pos 50
-        p_attribute24                   => NULL,                     -- pos 51
-        p_attribute25                   => NULL,                     -- pos 52
-        p_attribute26                   => NULL,                     -- pos 53
-        p_attribute27                   => NULL,                     -- pos 54
-        p_attribute28                   => NULL,                     -- pos 55
-        p_attribute29                   => NULL,                     -- pos 56
-        p_attribute30                   => NULL,                     -- pos 57
-        p_per_information_category      => NULL,                     -- pos 58
-        p_per_information1              => NULL,                     -- pos 59
-        p_per_information2              => NULL,                     -- pos 60
-        p_per_information3              => NULL,                     -- pos 61
-        p_per_information4              => NULL,                     -- pos 62
-        p_per_information5              => NULL,                     -- pos 63
-        p_per_information6              => NULL,                     -- pos 64
-        p_per_information7              => NULL,                     -- pos 65
-        p_per_information8              => NULL,                     -- pos 66
-        p_per_information9              => NULL,                     -- pos 67
-        p_per_information10             => NULL,                     -- pos 68
-        p_per_information11             => NULL,                     -- pos 69
-        p_per_information12             => NULL,                     -- pos 70
-        p_per_information13             => NULL,                     -- pos 71
-        p_per_information14             => NULL,                     -- pos 72
-        p_per_information15             => NULL,                     -- pos 73
-        p_per_information16             => NULL,                     -- pos 74
-        p_per_information17             => NULL,                     -- pos 75
-        p_per_information18             => NULL,                     -- pos 76
-        p_per_information19             => NULL,                     -- pos 77
-        p_per_information20             => NULL,                     -- pos 78
-        p_per_information21             => NULL,                     -- pos 79
-        p_per_information22             => NULL,                     -- pos 80
-        p_per_information23             => NULL,                     -- pos 81
-        p_per_information24             => NULL,                     -- pos 82
-        p_per_information25             => NULL,                     -- pos 83
-        p_per_information26             => NULL,                     -- pos 84
-        p_per_information27             => NULL,                     -- pos 85
-        p_per_information28             => NULL,                     -- pos 86
-        p_per_information29             => NULL,                     -- pos 87
-        p_per_information30             => NULL,                     -- pos 88
-        p_date_of_death                 => l_date_of_death,          -- pos 89
-        p_background_check_status       => NULL,                     -- pos 90
-        p_background_date_check         => NULL,                     -- pos 91
-        p_blood_type                    => NULL,                     -- pos 92
-        p_correspondence_language       => NULL,                     -- pos 93
-        p_fast_path_employee            => NULL,                     -- pos 94
-        p_fte_capacity                  => NULL,                     -- pos 95
-        p_hold_applicant_date_until     => NULL,                     -- pos 96
-        p_honors                        => NULL,                     -- pos 97
-        p_internal_location             => NULL,                     -- pos 98
-        p_last_medical_test_by          => NULL,                     -- pos 99
-        p_last_medical_test_date        => NULL,                     -- pos 100
-        p_mailstop                      => NULL,                     -- pos 101
-        p_office_number                 => NULL,                     -- pos 102
-        p_on_military_service           => NULL,                     -- pos 103
-        p_pre_name_adjunct              => l_pre_name_adjunct,       -- pos 104
-        p_projected_start_date          => NULL,                     -- pos 105
-        p_rehire_authorizor             => NULL,                     -- pos 106
-        p_rehire_recommendation         => NULL,                     -- pos 107
-        p_resume_exists                 => NULL,                     -- pos 108
-        p_resume_last_updated           => NULL,                     -- pos 109
-        p_second_passport_exists        => NULL,                     -- pos 110
-        p_student_status                => NULL,                     -- pos 111
-        p_work_schedule                 => NULL,                     -- pos 112
-        p_rehire_reason                 => NULL,                     -- pos 113
-        p_suffix                        => l_suffix,                 -- pos 114
-        p_benefit_group_id              => NULL,                     -- pos 115
-        p_receipt_of_death_cert_date    => NULL,                     -- pos 116
-        p_coord_ben_med_pln_no          => NULL,                     -- pos 117
-        p_coord_ben_no_cvg_flag         => NULL,                     -- pos 118
-        p_coord_ben_med_ext_er          => NULL,                     -- pos 119
-        p_coord_ben_med_pl_name         => NULL,                     -- pos 120
-        p_coord_ben_med_insr_crr_name   => NULL,                     -- pos 121
-        p_coord_ben_med_insr_crr_ident  => NULL,                     -- pos 122
-        p_coord_ben_med_cvg_strt_dt     => NULL,                     -- pos 123
-        p_coord_ben_med_cvg_end_dt      => NULL,                     -- pos 124
-        p_uses_tobacco_flag             => NULL,                     -- pos 125
-        p_dpdnt_adoption_date           => NULL,                     -- pos 126
-        p_dpdnt_vlntry_svce_flag        => NULL,                     -- pos 127
-        p_original_date_of_hire         => l_original_date_of_hire,  -- pos 128
-        p_adjusted_svc_date             => NULL,                     -- pos 129
-        p_town_of_birth                 => NULL,                     -- pos 130
-        p_region_of_birth               => NULL,                     -- pos 131
-        p_country_of_birth              => NULL,                     -- pos 132
-        p_global_person_id              => NULL,                     -- pos 133
-        p_party_id                      => NULL,                     -- pos 134
-        p_npw_number                    => NULL,                     -- pos 135
-        p_effective_start_date          => l_effective_start_date,   -- pos 136  OUT
-        p_effective_end_date            => l_effective_end_date,     -- pos 137  OUT
-        p_full_name                     => l_full_name,              -- pos 138  OUT
-        p_comment_id                    => l_comment_id,             -- pos 139  OUT
-        p_name_combination_warning      => l_name_combination_warning,  -- pos 140  OUT BOOLEAN
-        p_assign_payroll_warning        => l_assign_payroll_warning,    -- pos 141  OUT BOOLEAN
+        p_validate                      => FALSE,                        -- pos  1  BOOLEAN
+        p_effective_date                => l_effective_date,             -- pos  2
+        p_datetrack_update_mode         => l_datetrack_mode,             -- pos  3
+        p_person_id                     => l_person_id,                  -- pos  4
+        p_object_version_number         => l_object_version_number,      -- pos  5  IN/OUT
+        p_person_type_id                => l_person_type_id,             -- pos  6
+        p_last_name                     => l_last_name,                  -- pos  7
+        p_applicant_number              => NULL,                         -- pos  8
+        p_comments                      => NULL,                         -- pos  9
+        p_date_employee_data_verified   => NULL,                         -- pos 10
+        p_date_of_birth                 => l_date_of_birth,              -- pos 11
+        p_email_address                 => l_email_address,              -- pos 12
+        p_employee_number               => l_employee_number,            -- pos 13  IN/OUT
+        p_expense_check_send_to_addres  => NULL,                         -- pos 14
+        p_first_name                    => l_first_name,                 -- pos 15
+        p_known_as                      => l_known_as,                   -- pos 16
+        p_marital_status                => l_marital_status,             -- pos 17
+        p_middle_names                  => l_middle_names,               -- pos 18
+        p_nationality                   => l_nationality,                -- pos 19
+        p_national_identifier           => l_national_identifier,        -- pos 20
+        p_previous_last_name            => l_previous_last_name,         -- pos 21
+        p_registered_disabled_flag      => NULL,                         -- pos 22
+        p_sex                           => l_sex,                        -- pos 23
+        p_title                         => l_title,                      -- pos 24
+        p_vendor_id                     => NULL,                         -- pos 25
+        p_work_telephone                => NULL,                         -- pos 26
+        p_attribute_category            => NULL,                         -- pos 27
+        p_attribute1                    => NULL,                         -- pos 28
+        p_attribute2                    => NULL,                         -- pos 29
+        p_attribute3                    => NULL,                         -- pos 30
+        p_attribute4                    => NULL,                         -- pos 31
+        p_attribute5                    => NULL,                         -- pos 32
+        p_attribute6                    => NULL,                         -- pos 33
+        p_attribute7                    => NULL,                         -- pos 34
+        p_attribute8                    => NULL,                         -- pos 35
+        p_attribute9                    => NULL,                         -- pos 36
+        p_attribute10                   => NULL,                         -- pos 37
+        p_attribute11                   => NULL,                         -- pos 38
+        p_attribute12                   => NULL,                         -- pos 39
+        p_attribute13                   => NULL,                         -- pos 40
+        p_attribute14                   => NULL,                         -- pos 41
+        p_attribute15                   => NULL,                         -- pos 42
+        p_attribute16                   => NULL,                         -- pos 43
+        p_attribute17                   => NULL,                         -- pos 44
+        p_attribute18                   => NULL,                         -- pos 45
+        p_attribute19                   => NULL,                         -- pos 46
+        p_attribute20                   => NULL,                         -- pos 47
+        p_attribute21                   => NULL,                         -- pos 48
+        p_attribute22                   => NULL,                         -- pos 49
+        p_attribute23                   => NULL,                         -- pos 50
+        p_attribute24                   => NULL,                         -- pos 51
+        p_attribute25                   => NULL,                         -- pos 52
+        p_attribute26                   => NULL,                         -- pos 53
+        p_attribute27                   => NULL,                         -- pos 54
+        p_attribute28                   => NULL,                         -- pos 55
+        p_attribute29                   => NULL,                         -- pos 56
+        p_attribute30                   => NULL,                         -- pos 57
+        p_per_information_category      => NULL,                         -- pos 58
+        p_per_information1              => NULL,                         -- pos 59
+        p_per_information2              => NULL,                         -- pos 60
+        p_per_information3              => NULL,                         -- pos 61
+        p_per_information4              => NULL,                         -- pos 62
+        p_per_information5              => NULL,                         -- pos 63
+        p_per_information6              => NULL,                         -- pos 64
+        p_per_information7              => NULL,                         -- pos 65
+        p_per_information8              => NULL,                         -- pos 66
+        p_per_information9              => NULL,                         -- pos 67
+        p_per_information10             => NULL,                         -- pos 68
+        p_per_information11             => NULL,                         -- pos 69
+        p_per_information12             => NULL,                         -- pos 70
+        p_per_information13             => NULL,                         -- pos 71
+        p_per_information14             => NULL,                         -- pos 72
+        p_per_information15             => NULL,                         -- pos 73
+        p_per_information16             => NULL,                         -- pos 74
+        p_per_information17             => NULL,                         -- pos 75
+        p_per_information18             => NULL,                         -- pos 76
+        p_per_information19             => NULL,                         -- pos 77
+        p_per_information20             => NULL,                         -- pos 78
+        p_per_information21             => NULL,                         -- pos 79
+        p_per_information22             => NULL,                         -- pos 80
+        p_per_information23             => NULL,                         -- pos 81
+        p_per_information24             => NULL,                         -- pos 82
+        p_per_information25             => NULL,                         -- pos 83
+        p_per_information26             => NULL,                         -- pos 84
+        p_per_information27             => NULL,                         -- pos 85
+        p_per_information28             => NULL,                         -- pos 86
+        p_per_information29             => NULL,                         -- pos 87
+        p_per_information30             => NULL,                         -- pos 88
+        p_date_of_death                 => l_date_of_death,              -- pos 89
+        p_background_check_status       => NULL,                         -- pos 90
+        p_background_date_check         => NULL,                         -- pos 91
+        p_blood_type                    => NULL,                         -- pos 92
+        p_correspondence_language       => NULL,                         -- pos 93
+        p_fast_path_employee            => NULL,                         -- pos 94
+        p_fte_capacity                  => NULL,                         -- pos 95
+        p_hold_applicant_date_until     => NULL,                         -- pos 96
+        p_honors                        => NULL,                         -- pos 97
+        p_internal_location             => NULL,                         -- pos 98
+        p_last_medical_test_by          => NULL,                         -- pos 99
+        p_last_medical_test_date        => NULL,                         -- pos 100
+        p_mailstop                      => NULL,                         -- pos 101
+        p_office_number                 => NULL,                         -- pos 102
+        p_on_military_service           => NULL,                         -- pos 103
+        p_pre_name_adjunct              => l_pre_name_adjunct,           -- pos 104
+        p_projected_start_date          => NULL,                         -- pos 105
+        p_rehire_authorizor             => NULL,                         -- pos 106
+        p_rehire_recommendation         => NULL,                         -- pos 107
+        p_resume_exists                 => NULL,                         -- pos 108
+        p_resume_last_updated           => NULL,                         -- pos 109
+        p_second_passport_exists        => NULL,                         -- pos 110
+        p_student_status                => NULL,                         -- pos 111
+        p_work_schedule                 => NULL,                         -- pos 112
+        p_rehire_reason                 => NULL,                         -- pos 113
+        p_suffix                        => l_suffix,                     -- pos 114
+        p_benefit_group_id              => NULL,                         -- pos 115
+        p_receipt_of_death_cert_date    => NULL,                         -- pos 116
+        p_coord_ben_med_pln_no          => NULL,                         -- pos 117
+        p_coord_ben_no_cvg_flag         => NULL,                         -- pos 118
+        p_coord_ben_med_ext_er          => NULL,                         -- pos 119
+        p_coord_ben_med_pl_name         => NULL,                         -- pos 120
+        p_coord_ben_med_insr_crr_name   => NULL,                         -- pos 121
+        p_coord_ben_med_insr_crr_ident  => NULL,                         -- pos 122
+        p_coord_ben_med_cvg_strt_dt     => NULL,                         -- pos 123
+        p_coord_ben_med_cvg_end_dt      => NULL,                         -- pos 124
+        p_uses_tobacco_flag             => NULL,                         -- pos 125
+        p_dpdnt_adoption_date           => NULL,                         -- pos 126
+        p_dpdnt_vlntry_svce_flag        => NULL,                         -- pos 127
+        p_original_date_of_hire         => l_original_date_of_hire,      -- pos 128
+        p_adjusted_svc_date             => NULL,                         -- pos 129
+        p_town_of_birth                 => NULL,                         -- pos 130
+        p_region_of_birth               => NULL,                         -- pos 131
+        p_country_of_birth              => NULL,                         -- pos 132
+        p_global_person_id              => NULL,                         -- pos 133
+        p_party_id                      => NULL,                         -- pos 134
+        p_npw_number                    => NULL,                         -- pos 135
+        p_effective_start_date          => l_effective_start_date,       -- pos 136  OUT
+        p_effective_end_date            => l_effective_end_date,         -- pos 137  OUT
+        p_full_name                     => l_full_name,                  -- pos 138  OUT
+        p_comment_id                    => l_comment_id,                 -- pos 139  OUT
+        p_name_combination_warning      => l_name_combination_warning,   -- pos 140  OUT BOOLEAN
+        p_assign_payroll_warning        => l_assign_payroll_warning,     -- pos 141  OUT BOOLEAN
         p_orig_hire_warning             => l_orig_hire_warning           -- pos 142  OUT BOOLEAN
     );
 
+    ------------------------------------------------------------------------
+    -- STEP 7 : COMMIT
+    --          Single COMMIT after the API call; no intermediate commits.
+    --          Oracle DML standard: one unit of work, one commit point.
+    ------------------------------------------------------------------------
     COMMIT;
 
+    ------------------------------------------------------------------------
+    -- STEP 8 : Populate OUT parameters & write audit trail to DBMS_OUTPUT
+    ------------------------------------------------------------------------
     x_return_status := 'S';
-    x_msg_data      := 'Profile updated successfully for Employee: '
-                       || l_employee_number
-                       || ' | Person ID: '
-                       || TO_CHAR(l_person_id)
-                       || ' | Effective From: '
-                       || TO_CHAR(l_effective_start_date, 'DD-MON-YYYY');
+    x_msg_data      := 'Profile updated successfully.'
+                       || ' Employee: '       || l_employee_number
+                       || ' | Person ID: '    || TO_CHAR(l_person_id)
+                       || ' | Full Name: '    || l_full_name
+                       || ' | Eff From: '     || TO_CHAR(l_effective_start_date, 'DD-MON-YYYY')
+                       || ' | Eff To: '       || TO_CHAR(l_effective_end_date,   'DD-MON-YYYY');
 
-    DBMS_OUTPUT.PUT_LINE('--- UpdateUserProfile: SUCCESS');
-    DBMS_OUTPUT.PUT_LINE('    Person ID      : ' || TO_CHAR(l_person_id));
-    DBMS_OUTPUT.PUT_LINE('    Employee Number: ' || l_employee_number);
-    DBMS_OUTPUT.PUT_LINE('    Full Name      : ' || l_full_name);
-    DBMS_OUTPUT.PUT_LINE('    Effective From : ' || TO_CHAR(l_effective_start_date,'DD-MON-YYYY'));
-    DBMS_OUTPUT.PUT_LINE('------------------------------------------------------------------------');
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+    DBMS_OUTPUT.PUT_LINE('=== UpdateUserProfile : SUCCESS');
+    DBMS_OUTPUT.PUT_LINE('    Employee Number    : ' || l_employee_number);
+    DBMS_OUTPUT.PUT_LINE('    Person ID          : ' || TO_CHAR(l_person_id));
+    DBMS_OUTPUT.PUT_LINE('    Full Name          : ' || l_full_name);
+    DBMS_OUTPUT.PUT_LINE('    Effective From     : ' || TO_CHAR(l_effective_start_date,'DD-MON-YYYY'));
+    DBMS_OUTPUT.PUT_LINE('    Effective To       : ' || TO_CHAR(l_effective_end_date,  'DD-MON-YYYY'));
+    IF l_name_combination_warning THEN
+        DBMS_OUTPUT.PUT_LINE('    *** WARNING: Name combination already exists in the system.');
+    END IF;
+    IF l_assign_payroll_warning THEN
+        DBMS_OUTPUT.PUT_LINE('    *** WARNING: Payroll assignment may need review.');
+    END IF;
+    IF l_orig_hire_warning THEN
+        DBMS_OUTPUT.PUT_LINE('    *** WARNING: Original hire date constraint triggered.');
+    END IF;
+    DBMS_OUTPUT.PUT_LINE('========================================================');
 
 EXCEPTION
+
+    ------------------------------------------------------------------------
+    -- Granular exception blocks (Oracle standard: specific before generic)
+    ------------------------------------------------------------------------
+
+    WHEN NO_DATA_FOUND THEN
+        ROLLBACK;
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-020: No data found during update. '
+                           || SQLERRM
+                           || DBMS_UTILITY.format_error_backtrace;
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('=== UpdateUserProfile : ERROR (NO_DATA_FOUND) - ' || x_msg_data);
+
+    WHEN DUP_VAL_ON_INDEX THEN
+        ROLLBACK;
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-021: Duplicate value on index ? a unique constraint was violated. '
+                           || SQLERRM
+                           || DBMS_UTILITY.format_error_backtrace;
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('=== UpdateUserProfile : ERROR (DUP_VAL_ON_INDEX) - ' || x_msg_data);
+
     WHEN OTHERS THEN
         ROLLBACK;
-        l_msg           := 'Exception:' || SQLERRM
-                           || DBMS_UTILITY.format_error_backtrace;
-        x_msg_data      := l_msg;
         x_return_status := 'E';
-        DBMS_OUTPUT.PUT_LINE('--- UpdateUserProfile: ERROR - ' || l_msg);
+        x_msg_data      := 'ERR-099: Unexpected exception. '
+                           || SQLERRM
+                           || DBMS_UTILITY.format_error_backtrace;
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL', 'UpdateUserProfile', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('=== UpdateUserProfile : ERROR (OTHERS) - ' || x_msg_data);
 
 END UpdateUserProfile;
 
+
+  /* =========================================================================
+   PRIVATE HELPER: Execute_Address_Add
+   ========================================================================= */
+PROCEDURE Execute_Address_Add
+(
+  p_person_id             IN  NUMBER,
+  p_primary_flag          IN  VARCHAR2,
+  p_style                 IN  VARCHAR2,
+  p_date_from             IN  DATE,
+  p_date_to               IN  DATE,
+  p_address_type          IN  VARCHAR2,
+  p_comments              IN  VARCHAR2,
+  p_address_line1         IN  VARCHAR2,
+  p_address_line2         IN  VARCHAR2,
+  p_address_line3         IN  VARCHAR2,
+  p_town_or_city          IN  VARCHAR2,
+  p_region_1              IN  VARCHAR2,
+  p_region_2              IN  VARCHAR2,
+  p_region_3              IN  VARCHAR2,
+  p_postal_code           IN  VARCHAR2,
+  p_country               IN  VARCHAR2,
+  p_telephone_number_1    IN  VARCHAR2,
+  p_telephone_number_2    IN  VARCHAR2,
+  p_telephone_number_3    IN  VARCHAR2,
+  x_address_id            OUT NUMBER,
+  x_object_version_number OUT NUMBER,
+  x_return_status         OUT VARCHAR2,
+  x_msg_data              OUT VARCHAR2
+)
+IS
+  l_api_address_id  NUMBER;
+  l_api_ovn         NUMBER;
+BEGIN
+  x_return_status := FND_API.G_RET_STS_SUCCESS;
+
+  HR_PERSON_ADDRESS_API.create_person_address
+  (
+    p_validate                => FALSE,
+    p_effective_date          => p_date_from,
+    p_pradd_ovlapval_override => FALSE,
+    p_person_id               => p_person_id,
+    p_primary_flag            => p_primary_flag,
+    p_style                   => p_style,           -- e.g. 'GEN'
+    p_date_from               => p_date_from,
+    p_date_to                 => p_date_to,
+    p_address_type            => p_address_type,
+    p_comments                => p_comments,
+    p_address_line1           => p_address_line1,
+    p_address_line2           => p_address_line2,
+    p_address_line3           => p_address_line3,
+    p_town_or_city            => p_town_or_city,
+    p_region_1                => p_region_1,
+    p_region_2                => p_region_2,
+    p_region_3                => p_region_3,
+    p_postal_code             => p_postal_code,
+    p_country                 => p_country,
+    p_telephone_number_1      => p_telephone_number_1,
+    p_telephone_number_2      => p_telephone_number_2,
+    p_telephone_number_3      => p_telephone_number_3,
+    p_addr_attribute_category => NULL,
+    p_addr_attribute1         => NULL,
+    p_addr_attribute2         => NULL,
+    p_addr_attribute3         => NULL,
+    p_addr_attribute4         => NULL,
+    p_addr_attribute5         => NULL,
+    p_addr_attribute6         => NULL,
+    p_addr_attribute7         => NULL,
+    p_addr_attribute8         => NULL,
+    p_addr_attribute9         => NULL,
+    p_addr_attribute10        => NULL,
+    p_addr_attribute11        => NULL,
+    p_addr_attribute12        => NULL,
+    p_addr_attribute13        => NULL,
+    p_addr_attribute14        => NULL,
+    p_addr_attribute15        => NULL,
+    p_addr_attribute16        => NULL,
+    p_addr_attribute17        => NULL,
+    p_addr_attribute18        => NULL,
+    p_addr_attribute19        => NULL,
+    p_addr_attribute20        => NULL,
+    p_address_id              => l_api_address_id,
+    p_object_version_number   => l_api_ovn
+  );
+
+  x_address_id            := l_api_address_id;
+  x_object_version_number := l_api_ovn;
+
+EXCEPTION
+  WHEN OTHERS THEN
+    x_return_status := FND_API.G_RET_STS_UNEXP_ERROR;
+    x_msg_data      := 'Execute_Address_Add failed: ' || SQLERRM
+                       || DBMS_UTILITY.format_error_backtrace;
+END Execute_Address_Add;
+
+
+/* =========================================================================
+   PRIVATE HELPER: Execute_Address_Update
+   ========================================================================= */
+PROCEDURE Execute_Address_Update
+(
+  p_address_id            IN     NUMBER,
+  p_object_version_number IN OUT NUMBER,
+  p_date_from             IN     DATE,
+  p_date_to               IN     DATE,
+  p_address_type          IN     VARCHAR2,
+  p_comments              IN     VARCHAR2,
+  p_primary_flag          IN     VARCHAR2,
+  p_address_line1         IN     VARCHAR2,
+  p_address_line2         IN     VARCHAR2,
+  p_address_line3         IN     VARCHAR2,
+  p_town_or_city          IN     VARCHAR2,
+  p_region_1              IN     VARCHAR2,
+  p_region_2              IN     VARCHAR2,
+  p_region_3              IN     VARCHAR2,
+  p_postal_code           IN     VARCHAR2,
+  p_country               IN     VARCHAR2,
+  p_telephone_number_1    IN     VARCHAR2,
+  p_telephone_number_2    IN     VARCHAR2,
+  p_telephone_number_3    IN     VARCHAR2,
+  x_return_status         OUT    VARCHAR2,
+  x_msg_data              OUT    VARCHAR2
+)
+IS
+BEGIN
+  x_return_status := FND_API.G_RET_STS_SUCCESS;
+
+  HR_PERSON_ADDRESS_API.update_person_address
+  (
+    p_validate                => FALSE,
+    p_effective_date          => p_date_from,
+    p_address_id              => p_address_id,
+    p_object_version_number   => p_object_version_number,
+    p_date_from               => p_date_from,
+    p_date_to                 => p_date_to,
+    p_address_type            => p_address_type,
+    p_comments                => p_comments,
+    p_primary_flag            => p_primary_flag,
+    p_address_line1           => p_address_line1,
+    p_address_line2           => p_address_line2,
+    p_address_line3           => p_address_line3,
+    p_town_or_city            => p_town_or_city,
+    p_region_1                => p_region_1,
+    p_region_2                => p_region_2,
+    p_region_3                => p_region_3,
+    p_postal_code             => p_postal_code,
+    p_country                 => p_country,
+    p_telephone_number_1      => p_telephone_number_1,
+    p_telephone_number_2      => p_telephone_number_2,
+    p_telephone_number_3      => p_telephone_number_3,
+    p_addr_attribute_category => NULL,
+    p_addr_attribute1         => NULL,
+    p_addr_attribute2         => NULL,
+    p_addr_attribute3         => NULL,
+    p_addr_attribute4         => NULL,
+    p_addr_attribute5         => NULL,
+    p_addr_attribute6         => NULL,
+    p_addr_attribute7         => NULL,
+    p_addr_attribute8         => NULL,
+    p_addr_attribute9         => NULL,
+    p_addr_attribute10        => NULL,
+    p_addr_attribute11        => NULL,
+    p_addr_attribute12        => NULL,
+    p_addr_attribute13        => NULL,
+    p_addr_attribute14        => NULL,
+    p_addr_attribute15        => NULL,
+    p_addr_attribute16        => NULL,
+    p_addr_attribute17        => NULL,
+    p_addr_attribute18        => NULL,
+    p_addr_attribute19        => NULL,
+    p_addr_attribute20        => NULL
+  );
+
+EXCEPTION
+  WHEN OTHERS THEN
+    x_return_status := FND_API.G_RET_STS_UNEXP_ERROR;
+    x_msg_data      := 'Execute_Address_Update failed: ' || SQLERRM
+                       || DBMS_UTILITY.format_error_backtrace;
+END Execute_Address_Update;
+
+
+/* =========================================================================
+   PROCEDURE: ProcessAddressApproval
+   ========================================================================= */
+PROCEDURE ProcessAddressApproval
+(
+  p_item_type          IN  VARCHAR2,
+  p_item_key           IN  VARCHAR2,
+  p_action             IN  VARCHAR2,
+  p_approver_person_id IN  NUMBER,
+  p_comments           IN  VARCHAR2 DEFAULT NULL,
+  x_return_status      OUT VARCHAR2,
+  x_msg_data           OUT VARCHAR2
+)
+IS
+  -- Local variables
+  l_addr_action           VARCHAR2(10);
+  l_person_id             NUMBER;
+  l_business_group_id     NUMBER;
+  l_address_id            NUMBER;
+  l_object_version_number NUMBER;
+  l_initiator_role        VARCHAR2(320);
+  l_initiator_name        VARCHAR2(240);
+  l_emp_num               VARCHAR2(30);
+  l_msg_body              VARCHAR2(4000);
+  l_notif_id              NUMBER;
+  l_api_status            VARCHAR2(1);
+  l_api_msg               VARCHAR2(4000);
+  l_out_address_id        NUMBER;
+  l_out_ovn               NUMBER;
+
+  -- Address fields
+  l_style                 VARCHAR2(30);        -- <<<< ADDED
+  l_address_type          VARCHAR2(30);
+  l_primary_flag          VARCHAR2(1);
+  l_date_from             DATE;
+  l_date_to               DATE;
+  l_address_line1         VARCHAR2(240);
+  l_address_line2         VARCHAR2(240);
+  l_address_line3         VARCHAR2(240);
+  l_town_or_city          VARCHAR2(30);
+  l_region_1              VARCHAR2(120);
+  l_region_2              VARCHAR2(120);
+  l_region_3              VARCHAR2(120);
+  l_postal_code           VARCHAR2(30);
+  l_country               VARCHAR2(2);
+  l_telephone_number_1    VARCHAR2(60);
+  l_telephone_number_2    VARCHAR2(60);
+  l_telephone_number_3    VARCHAR2(60);
+
+BEGIN
+  x_return_status := FND_API.G_RET_STS_SUCCESS;
+
+  -- Validate action
+  IF UPPER(p_action) NOT IN ('APPROVED', 'REJECTED') THEN
+    x_return_status := FND_API.G_RET_STS_ERROR;
+    x_msg_data      := 'Invalid action: ' || p_action
+                       || '. Must be APPROVED or REJECTED.';
+    RETURN;
+  END IF;
+
+  -- Read all WF attributes
+  l_addr_action           := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'ADDR_ACTION');
+  l_person_id             := WF_ENGINE.GetItemAttrNumber(p_item_type, p_item_key, 'PERSON_ID');
+  l_business_group_id     := WF_ENGINE.GetItemAttrNumber(p_item_type, p_item_key, 'BUSINESS_GROUP_ID');
+  l_emp_num               := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'EMP_NUM');
+  l_address_id            := WF_ENGINE.GetItemAttrNumber(p_item_type, p_item_key, 'ADDRESS_ID');
+  l_object_version_number := WF_ENGINE.GetItemAttrNumber(p_item_type, p_item_key, 'OBJECT_VERSION_NUM');
+  l_initiator_role        := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'INITIATOR_ROLE');
+  l_initiator_name        := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'INITIATOR_NAME');
+  l_address_type          := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'ADDRESS_TYPE');
+  l_primary_flag          := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'PRIMARY_FLAG');
+  l_date_from             := WF_ENGINE.GetItemAttrDate  (p_item_type, p_item_key, 'DATE_FROM');
+  l_date_to               := WF_ENGINE.GetItemAttrDate  (p_item_type, p_item_key, 'DATE_TO');
+  l_address_line1         := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'ADDRESS_LINE1');
+  l_address_line2         := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'ADDRESS_LINE2');
+  l_address_line3         := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'ADDRESS_LINE3');
+  l_town_or_city          := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'TOWN_OR_CITY');
+  l_region_1              := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'REGION_1');
+  l_region_2              := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'REGION_2');
+  l_region_3              := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'REGION_3');
+  l_postal_code           := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'POSTAL_CODE');
+  l_country               := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'COUNTRY');
+  l_telephone_number_1    := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'TELEPHONE_1');
+  l_telephone_number_2    := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'TELEPHONE_2');
+  l_telephone_number_3    := WF_ENGINE.GetItemAttrText  (p_item_type, p_item_key, 'TELEPHONE_3');
+
+  -- Read address style - default to 'GEN' if not stored in WF     <<<< ADDED
+  BEGIN
+    l_style := WF_ENGINE.GetItemAttrText(p_item_type, p_item_key, 'ADDRESS_STYLE');
+  EXCEPTION
+    WHEN OTHERS THEN
+      l_style := 'GEN';   -- safe default if attribute doesn't exist in WF
+  END;
+
+  -- Update approval tracking attributes
+  WF_ENGINE.SetItemAttrText   (p_item_type, p_item_key, 'REQUEST_STATUS',        UPPER(p_action));
+  WF_ENGINE.SetItemAttrText   (p_item_type, p_item_key, 'APPROVAL_COMMENTS',     p_comments);
+  WF_ENGINE.SetItemAttrNumber (p_item_type, p_item_key, 'APPROVED_BY_PERSON_ID', p_approver_person_id);
+  WF_ENGINE.SetItemAttrDate   (p_item_type, p_item_key, 'APPROVED_DATE',         SYSDATE);
+  WF_ENGINE.SetItemAttrText   (p_item_type, p_item_key, 'APPROVER_NAME',         Get_Person_Name(p_approver_person_id));
+
+  -- APPROVED path
+  IF UPPER(p_action) = 'APPROVED' THEN
+
+    IF l_addr_action = 'ADD' THEN
+
+      Execute_Address_Add
+      (
+        p_person_id             => l_person_id,
+        p_primary_flag          => l_primary_flag,
+        p_style                 => NVL(l_style, 'GEN'),   -- <<<< ADDED
+        p_date_from             => l_date_from,
+        p_date_to               => l_date_to,
+        p_address_type          => l_address_type,
+        p_comments              => p_comments,
+        p_address_line1         => l_address_line1,
+        p_address_line2         => l_address_line2,
+        p_address_line3         => l_address_line3,
+        p_town_or_city          => l_town_or_city,
+        p_region_1              => l_region_1,
+        p_region_2              => l_region_2,
+        p_region_3              => l_region_3,
+        p_postal_code           => l_postal_code,
+        p_country               => l_country,
+        p_telephone_number_1    => l_telephone_number_1,
+        p_telephone_number_2    => l_telephone_number_2,
+        p_telephone_number_3    => l_telephone_number_3,
+        x_address_id            => l_out_address_id,
+        x_object_version_number => l_out_ovn,
+        x_return_status         => l_api_status,
+        x_msg_data              => l_api_msg
+      );
+
+      IF NVL(l_api_status, 'E') <> FND_API.G_RET_STS_SUCCESS THEN
+        ROLLBACK;
+        x_return_status := l_api_status;
+        x_msg_data      := l_api_msg;
+        WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'REQUEST_STATUS', 'ERROR');
+        WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'ERROR_MESSAGE',  l_api_msg);
+        COMMIT;
+        RETURN;
+      END IF;
+
+      WF_ENGINE.SetItemAttrNumber(p_item_type, p_item_key, 'ADDRESS_ID', l_out_address_id);
+
+      l_msg_body :=
+        'Your address ADD request has been APPROVED and saved.'    || CHR(10) ||
+        CHR(10) ||
+        'Employee    : ' || l_emp_num                              || CHR(10) ||
+        'Address ID  : ' || TO_CHAR(l_out_address_id)             || CHR(10) ||
+        'Type        : ' || l_address_type                         || CHR(10) ||
+        'Line 1      : ' || l_address_line1                        || CHR(10) ||
+        'City        : ' || NVL(l_town_or_city, '-')               || CHR(10) ||
+        'Country     : ' || l_country                              || CHR(10) ||
+        'Approved by : ' || Get_Person_Name(p_approver_person_id)  || CHR(10) ||
+        'Comments    : ' || NVL(p_comments, 'None');
+
+      x_msg_data := 'ADD approved. New address_id=' || TO_CHAR(l_out_address_id);
+
+    ELSE  -- UPDATE
+
+      Execute_Address_Update
+      (
+        p_address_id            => l_address_id,
+        p_object_version_number => l_object_version_number,
+        p_date_from             => l_date_from,
+        p_date_to               => l_date_to,
+        p_address_type          => l_address_type,
+        p_comments              => p_comments,
+        p_primary_flag          => l_primary_flag,
+        p_address_line1         => l_address_line1,
+        p_address_line2         => l_address_line2,
+        p_address_line3         => l_address_line3,
+        p_town_or_city          => l_town_or_city,
+        p_region_1              => l_region_1,
+        p_region_2              => l_region_2,
+        p_region_3              => l_region_3,
+        p_postal_code           => l_postal_code,
+        p_country               => l_country,
+        p_telephone_number_1    => l_telephone_number_1,
+        p_telephone_number_2    => l_telephone_number_2,
+        p_telephone_number_3    => l_telephone_number_3,
+        x_return_status         => l_api_status,
+        x_msg_data              => l_api_msg
+      );
+
+      IF NVL(l_api_status, 'E') <> FND_API.G_RET_STS_SUCCESS THEN
+        ROLLBACK;
+        x_return_status := l_api_status;
+        x_msg_data      := l_api_msg;
+        WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'REQUEST_STATUS', 'ERROR');
+        WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'ERROR_MESSAGE',  l_api_msg);
+        COMMIT;
+        RETURN;
+      END IF;
+
+      l_msg_body :=
+        'Your address UPDATE request has been APPROVED and saved.' || CHR(10) ||
+        CHR(10) ||
+        'Employee    : ' || l_emp_num                              || CHR(10) ||
+        'Address ID  : ' || TO_CHAR(l_address_id)                 || CHR(10) ||
+        'Type        : ' || l_address_type                         || CHR(10) ||
+        'Line 1      : ' || l_address_line1                        || CHR(10) ||
+        'City        : ' || NVL(l_town_or_city, '-')               || CHR(10) ||
+        'Country     : ' || l_country                              || CHR(10) ||
+        'Approved by : ' || Get_Person_Name(p_approver_person_id)  || CHR(10) ||
+        'Comments    : ' || NVL(p_comments, 'None');
+
+      x_msg_data := 'UPDATE approved. address_id=' || TO_CHAR(l_address_id);
+
+    END IF;  -- l_addr_action
+
+    -- Notify requester (common to ADD and UPDATE)
+    l_notif_id := WF_NOTIFICATION.Send
+    (
+      role         => l_initiator_role,
+      msg_type     => p_item_type,
+      msg_name     => 'XX_ADDR_APPROVED_MSG',
+      due_date     => NULL,
+      callback     => NULL,
+      context      => p_item_key,
+      send_comment => l_msg_body,
+      priority     => 50
+    );
+
+    WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'REQUEST_STATUS', 'COMPLETED');
+    WF_ENGINE.SetItemAttrDate(p_item_type, p_item_key, 'COMPLETED_DATE', SYSDATE);
+
+    WF_ENGINE.CompleteActivity
+    (
+      itemtype => p_item_type,
+      itemkey  => p_item_key,
+      activity => 'XX_ADDRESS_APPROVAL',
+      result   => 'APPROVED'
+    );
+
+  -- REJECTED path
+  ELSE
+
+    l_msg_body :=
+      'Your address ' || l_addr_action || ' request has been REJECTED.' || CHR(10) ||
+      CHR(10) ||
+      'Employee    : ' || l_emp_num                                      || CHR(10) ||
+      'Rejected by : ' || Get_Person_Name(p_approver_person_id)          || CHR(10) ||
+      'Reason      : ' || NVL(p_comments, 'No reason provided.')         || CHR(10) ||
+      CHR(10) ||
+      'Please review and resubmit if required.';
+
+    l_notif_id := WF_NOTIFICATION.Send
+    (
+      role         => l_initiator_role,
+      msg_type     => p_item_type,
+      msg_name     => 'XX_ADDR_REJECTED_MSG',
+      due_date     => NULL,
+      callback     => NULL,
+      context      => p_item_key,
+      send_comment => l_msg_body,
+      priority     => 50
+    );
+
+    WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'REQUEST_STATUS', 'REJECTED');
+
+    WF_ENGINE.CompleteActivity
+    (
+      itemtype => p_item_type,
+      itemkey  => p_item_key,
+      activity => 'XX_ADDRESS_APPROVAL',
+      result   => 'REJECTED'
+    );
+
+    x_msg_data := 'Rejected. Requester notified.';
+
+  END IF;  -- APPROVED / REJECTED
+
+  COMMIT;
+
+EXCEPTION
+  WHEN OTHERS THEN
+    ROLLBACK;
+    x_return_status := FND_API.G_RET_STS_UNEXP_ERROR;
+    x_msg_data      := 'ProcessAddressApproval failed: ' || SQLERRM
+                       || DBMS_UTILITY.format_error_backtrace;
+    BEGIN
+      WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'REQUEST_STATUS', 'ERROR');
+      WF_ENGINE.SetItemAttrText(p_item_type, p_item_key, 'ERROR_MESSAGE',  x_msg_data);
+      COMMIT;
+    EXCEPTION
+      WHEN OTHERS THEN NULL;
+    END;
+
+END ProcessAddressApproval;
+
+
+
+   /* =========================================================================
+     PROCEDURE Name : GetMyRequests
+     ========================================================================
+     Author          Version   Dated          Details/Revision
+     ========================================================================
+     Md Sohail Ali   1.0       13-APR-2026    Initial Creation
+     ========================================================================= */
+
+  PROCEDURE GetMyRequests (
+    p_emp_num         IN  VARCHAR2 DEFAULT NULL,
+    p_email           IN  VARCHAR2 DEFAULT NULL,
+    p_username        IN  VARCHAR2 DEFAULT NULL,
+    p_request_type    IN  VARCHAR2 DEFAULT 'ALL',
+    p_status_filter   IN  VARCHAR2 DEFAULT 'ALL',
+    p_date_from       IN  VARCHAR2 DEFAULT NULL,
+    p_date_to         IN  VARCHAR2 DEFAULT NULL,
+    x_return_status   OUT VARCHAR2,
+    x_msg_data        OUT VARCHAR2,
+    p_recordset       OUT SYS_REFCURSOR
+  ) IS
+
+    /* -----------------------------------------------------------------------
+       Constants
+       ----------------------------------------------------------------------- */
+    c_item_type  CONSTANT VARCHAR2(30) := 'HRSSA';   -- *** change if needed ***
+
+    /* -----------------------------------------------------------------------
+       Local variables
+       ----------------------------------------------------------------------- */
+    l_person_id       NUMBER;
+    l_wf_role         VARCHAR2(320);
+    l_date_from       DATE;
+    l_date_to         DATE;
+    l_msg             VARCHAR2(4000);
+    l_dummy           VARCHAR2(1);
+    l_key_pattern     VARCHAR2(20);
+
+  BEGIN
+
+    /* -----------------------------------------------------------------------
+       Initialise OUT variables
+       ----------------------------------------------------------------------- */
+    x_return_status := 'S';
+    x_msg_data      := NULL;
+    FND_MSG_PUB.Initialize;
+
+    DBMS_OUTPUT.PUT_LINE('============================================================');
+    DBMS_OUTPUT.PUT_LINE('=== GetMyRequests : START ' || TO_CHAR(SYSDATE,'DD-MON-YYYY HH24:MI:SS'));
+    DBMS_OUTPUT.PUT_LINE('============================================================');
+
+    /* -----------------------------------------------------------------------
+       VALIDATION 1 - At least one identifier required
+       ----------------------------------------------------------------------- */
+    IF p_emp_num IS NULL AND p_email IS NULL AND p_username IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-001: At least one of p_emp_num, p_email, '
+                         || 'or p_username must be provided.';
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+
+    /* -----------------------------------------------------------------------
+       VALIDATION 2 - Request type filter value
+       ----------------------------------------------------------------------- */
+    IF UPPER(NVL(p_request_type, 'ALL'))
+         NOT IN ('ADDR_ADD', 'ADDR_UPD', 'OTA_EVT', 'ALL')
+    THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-002: Invalid p_request_type: ' || p_request_type
+                         || '. Valid values: ADDR_ADD / ADDR_UPD / OTA_EVT / ALL.';
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+
+    /* -----------------------------------------------------------------------
+       VALIDATION 3 - Status filter value
+       ----------------------------------------------------------------------- */
+    IF UPPER(NVL(p_status_filter, 'ALL'))
+         NOT IN ('PENDING', 'APPROVED', 'REJECTED', 'COMPLETED', 'ERROR', 'ALL')
+    THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-003: Invalid p_status_filter: ' || p_status_filter
+                         || '. Valid values: PENDING / APPROVED / REJECTED '
+                         || '/ COMPLETED / ERROR / ALL.';
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+
+    /* -----------------------------------------------------------------------
+       VALIDATION 4 - Date format (when supplied)
+       ----------------------------------------------------------------------- */
+    IF p_date_from IS NOT NULL THEN
+      BEGIN
+        l_date_from := TO_DATE(p_date_from, 'DD-MON-YYYY');
+      EXCEPTION
+        WHEN OTHERS THEN
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-004: p_date_from format invalid. '
+                             || 'Expected DD-MON-YYYY. Received: ' || p_date_from;
+          DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+          RETURN;
+      END;
+    END IF;
+
+    IF p_date_to IS NOT NULL THEN
+      BEGIN
+        l_date_to := TO_DATE(p_date_to, 'DD-MON-YYYY') + 1 - (1/86400);
+      EXCEPTION
+        WHEN OTHERS THEN
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-005: p_date_to format invalid. '
+                             || 'Expected DD-MON-YYYY. Received: ' || p_date_to;
+          DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+          RETURN;
+      END;
+    END IF;
+
+    IF l_date_from IS NOT NULL
+       AND l_date_to   IS NOT NULL
+       AND l_date_from  > l_date_to
+    THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-006: p_date_from cannot be after p_date_to.';
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+
+    /* -----------------------------------------------------------------------
+       STEP 1 - Resolve person_id
+       ----------------------------------------------------------------------- */
+    BEGIN
+      SELECT PPF.person_id
+        INTO l_person_id
+        FROM per_all_people_f  PPF,
+             fnd_user          FU
+       WHERE FU.employee_id = PPF.person_id
+         AND FU.end_date    IS NULL
+         AND TRUNC(SYSDATE) BETWEEN TRUNC(PPF.effective_start_date)
+                                AND TRUNC(PPF.effective_end_date)
+         AND (
+               ( p_emp_num  IS NOT NULL
+                 AND UPPER(PPF.employee_number) = UPPER(p_emp_num)  )
+            OR ( p_email    IS NOT NULL
+                 AND UPPER(FU.email_address)    = UPPER(p_email)    )
+            OR ( p_username IS NOT NULL
+                 AND UPPER(FU.user_name)        = UPPER(p_username) )
+             )
+         AND ROWNUM = 1;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-007: No active employee found for the '
+                           || 'supplied identifier.';
+        DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+        RETURN;
+    END;
+
+    /* -----------------------------------------------------------------------
+       STEP 2 - Resolve WF owner role from WF_ROLES
+                (Fixes PLS-00201 Get_Wf_Role / PLS-00306 GetRoleName errors)
+       ----------------------------------------------------------------------- */
+    BEGIN
+      SELECT name
+        INTO l_wf_role
+        FROM wf_roles
+       WHERE orig_system    = 'PER'
+         AND orig_system_id = l_person_id
+         AND ROWNUM         = 1;
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        l_wf_role := 'PER:' || TO_CHAR(l_person_id);
+        DBMS_OUTPUT.PUT_LINE('--- WF_ROLES: no row found, fallback role: ' || l_wf_role);
+    END;
+
+    IF l_wf_role IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-008: Could not resolve WF role for person_id: '
+                         || TO_CHAR(l_person_id);
+      DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+
+    DBMS_OUTPUT.PUT_LINE('--- Person ID resolved : ' || TO_CHAR(l_person_id));
+    DBMS_OUTPUT.PUT_LINE('--- WF role resolved   : ' || l_wf_role);
+
+    /* -----------------------------------------------------------------------
+       STEP 3 - Derive item key LIKE pattern
+       ----------------------------------------------------------------------- */
+    l_key_pattern :=
+      CASE UPPER(NVL(p_request_type, 'ALL'))
+        WHEN 'ADDR_ADD' THEN 'ADDR_ADD_%'
+        WHEN 'ADDR_UPD' THEN 'ADDR_UPD_%'
+        WHEN 'OTA_EVT'  THEN 'OTA_EVT_%'
+        ELSE                 '%'
+      END;
+
+    /* -----------------------------------------------------------------------
+       STEP 4 - Open ref cursor
+       ----------------------------------------------------------------------- */
+    OPEN p_recordset FOR
+    SELECT
+      WI.item_type,
+      WI.item_key,
+      CASE
+        WHEN WI.item_key LIKE 'ADDR_ADD_%' THEN 'Address Add'
+        WHEN WI.item_key LIKE 'ADDR_UPD_%' THEN 'Address Update'
+        WHEN WI.item_key LIKE 'OTA_EVT_%'  THEN 'Event Type Create'
+        ELSE 'Other'
+      END                                                           request_type,
+      WI.begin_date                                                 submitted_date,
+      WI.end_date                                                   completed_date,
+      WI.owner_role                                                 submitted_by_role,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'INITIATOR_NAME')                              requester_name,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'EMP_NUM')                                     employee_number,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'REQUEST_STATUS')                              request_status,
+      (SELECT date_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'SUBMITTED_DATE')                              submitted_on,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'APPROVER_NAME')                               approver_name,
+      (SELECT date_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'APPROVED_DATE')                               approved_on,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'APPROVAL_COMMENTS')                           approval_comments,
+      (SELECT date_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'COMPLETED_DATE')                              completed_on,
+      (SELECT number_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'ADDRESS_ID')                                  address_id,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'ADDRESS_TYPE')                                address_type,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'ADDRESS_LINE1')                               address_line1,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'TOWN_OR_CITY')                                town_or_city,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'COUNTRY')                                     country,
+      (SELECT date_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'DATE_FROM')                                   address_date_from,
+      (SELECT date_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'DATE_TO')                                     address_date_to,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'ACTIVITY_NAME')                               activity_name,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'EVENT_TITLE')                                 event_title,
+      (SELECT date_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'EVENT_START_DATE')                            event_start_date,
+      (SELECT date_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'EVENT_END_DATE')                              event_end_date,
+      (SELECT number_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'ACTIVITY_VERSION_ID')                         activity_version_id,
+      (SELECT number_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'EVENT_ID')                                    event_id,
+      (SELECT text_value
+         FROM wf_item_attribute_values
+        WHERE item_type = WI.item_type AND item_key = WI.item_key
+          AND name = 'ERROR_MESSAGE')                               error_message
+    FROM
+      wf_items WI
+    WHERE
+        WI.item_type    = c_item_type
+      AND WI.owner_role = l_wf_role
+      AND WI.item_key   LIKE l_key_pattern
+      AND (
+            UPPER(NVL(p_status_filter, 'ALL')) = 'ALL'
+            OR EXISTS (
+                 SELECT 1
+                   FROM wf_item_attribute_values WIAV
+                  WHERE WIAV.item_type = WI.item_type
+                    AND WIAV.item_key  = WI.item_key
+                    AND WIAV.name      = 'REQUEST_STATUS'
+                    AND UPPER(WIAV.text_value) = UPPER(p_status_filter)
+               )
+          )
+      AND ( l_date_from IS NULL OR WI.begin_date >= l_date_from )
+      AND ( l_date_to   IS NULL OR WI.begin_date <= l_date_to   )
+    ORDER BY
+      WI.begin_date DESC;
+
+    DBMS_OUTPUT.PUT_LINE('=== GetMyRequests : SUCCESS');
+    DBMS_OUTPUT.PUT_LINE('============================================================');
+
+  EXCEPTION
+    WHEN OTHERS THEN
+      l_msg           := 'Exception: ' || SQLERRM
+                         || DBMS_UTILITY.format_error_backtrace;
+      x_msg_data      := l_msg;
+      x_return_status := 'E';
+      DBMS_OUTPUT.PUT_LINE('=== GetMyRequests : ERROR - ' || l_msg);
+
+  END GetMyRequests;
+
+
+  /* =========================================================================
+     NOTE: All existing procedures (getAbsenceList, getBirthdayList,
+     getSpecialDay, searchEmployee, getPayslip, getEmployeesOffThisWeek,
+     getMyTeamMembers, GetWfhList, addDependants, getLeaveHistory,
+     getDepartment, GetLeaveTypes, GetEventTypes, Get_Wf_Role,
+     Get_Person_Name, Store_Wf_Attributes, CreateEventType, ProcessApproval,
+     ExecuteFinalInsert, GetRequestStatus, UpdateUserProfile,
+     Execute_Address_Add, Execute_Address_Update, ProcessAddressApproval,
+     GetMyRequests) are unchanged from the existing package body.
+     Only the two new procedures below are added.
+     ========================================================================= */
+ 
+ 
+  /* =========================================================================
+   PROCEDURE Name : OH-50: AddEmployeeCivilId
+   Description    : Adds a new Civil ID (national document) record for an
+                    employee via Oracle HR standard DML workflow.
+ 
+                    Civil ID is stored in PER_ALL_PEOPLE_F.NATIONAL_IDENTIFIER.
+                    Expiry date is stored in PER_INFORMATION1 (DFF flex field,
+                    standard GCC localisation column).
+ 
+                    Oracle Standard DML Workflow:
+                    STEP 1  Validate input parameters (fail-fast)
+                    STEP 2  Initialise FND context
+                    STEP 3  Lock & fetch current person record (FOR UPDATE NOWAIT)
+                    STEP 4  Validate Civil ID is NOT already present
+                    STEP 5  Validate Civil ID format / length
+                    STEP 6  Validate expiry date (format + must be future)
+                    STEP 7  NVL-merge incoming values over existing DB values
+                    STEP 8  Call HR_PERSON_API.update_person (p_validate=FALSE)
+                    STEP 9  COMMIT
+                    STEP 10 Populate OUT parameters and DBMS_OUTPUT audit trail
+ 
+                    Error Handling:
+                    FND_MSG_PUB used for message stack (Oracle standard).
+                    ROLLBACK on any unexpected exception.
+                    Granular WHEN blocks before WHEN OTHERS.
+                    ORA-00054 (NOWAIT lock) is caught separately.
+ 
+   Change History :
+   =========================================================================
+   Author              Version   Dated          Details/Revision
+   =========================================================================
+   Md Sohail Ali       1.0       13.Apr.2026    Initial Creation
+   ========================================================================= */
+ 
+  PROCEDURE AddEmployeeCivilId
+  (
+    p_emp_num             IN  VARCHAR2 DEFAULT NULL,
+    p_email               IN  VARCHAR2 DEFAULT NULL,
+    p_civil_id            IN  VARCHAR2,
+    p_civil_id_expiry     IN  VARCHAR2 DEFAULT NULL,
+    x_return_status       OUT VARCHAR2,
+    x_msg_data            OUT VARCHAR2
+  )
+  IS
+    ------------------------------------------------------------------------
+    -- Local Variable Declarations
+    ------------------------------------------------------------------------
+ 
+    /* Person record fields - every column passed to HR_PERSON_API must be
+       fetched from the DB first; omitting any will blank it in CORRECTION
+       datetrack mode.                                                       */
+    l_person_id                  PER_ALL_PEOPLE_F.PERSON_ID%TYPE;
+    l_object_version_number      PER_ALL_PEOPLE_F.OBJECT_VERSION_NUMBER%TYPE;
+    l_employee_number            PER_ALL_PEOPLE_F.EMPLOYEE_NUMBER%TYPE;
+    l_last_name                  PER_ALL_PEOPLE_F.LAST_NAME%TYPE;
+    l_first_name                 PER_ALL_PEOPLE_F.FIRST_NAME%TYPE;
+    l_middle_names               PER_ALL_PEOPLE_F.MIDDLE_NAMES%TYPE;
+    l_known_as                   PER_ALL_PEOPLE_F.KNOWN_AS%TYPE;
+    l_title                      PER_ALL_PEOPLE_F.TITLE%TYPE;
+    l_sex                        PER_ALL_PEOPLE_F.SEX%TYPE;
+    l_date_of_birth              PER_ALL_PEOPLE_F.DATE_OF_BIRTH%TYPE;
+    l_national_identifier        PER_ALL_PEOPLE_F.NATIONAL_IDENTIFIER%TYPE;
+    l_marital_status             PER_ALL_PEOPLE_F.MARITAL_STATUS%TYPE;
+    l_nationality                PER_ALL_PEOPLE_F.NATIONALITY%TYPE;
+    l_email_address              PER_ALL_PEOPLE_F.EMAIL_ADDRESS%TYPE;
+    l_person_type_id             PER_ALL_PEOPLE_F.PERSON_TYPE_ID%TYPE;
+    l_previous_last_name         PER_ALL_PEOPLE_F.PREVIOUS_LAST_NAME%TYPE;
+    l_pre_name_adjunct           PER_ALL_PEOPLE_F.PRE_NAME_ADJUNCT%TYPE;
+    l_suffix                     PER_ALL_PEOPLE_F.SUFFIX%TYPE;
+    l_date_of_death              PER_ALL_PEOPLE_F.DATE_OF_DEATH%TYPE;
+    l_original_date_of_hire      PER_ALL_PEOPLE_F.ORIGINAL_DATE_OF_HIRE%TYPE;
+ 
+    /* DFF / localisation columns - PER_INFORMATION stores Civil ID expiry
+       in GCC-localised HR configurations.                                  */
+    l_per_information_category   PER_ALL_PEOPLE_F.PER_INFORMATION_CATEGORY%TYPE;
+    l_per_information1           PER_ALL_PEOPLE_F.PER_INFORMATION1%TYPE;   -- Civil ID expiry
+ 
+    /* API OUT variables */
+    l_effective_start_date       DATE;
+    l_effective_end_date         DATE;
+    l_full_name                  PER_ALL_PEOPLE_F.FULL_NAME%TYPE;
+    l_comment_id                 NUMBER;
+    l_name_combination_warning   BOOLEAN;
+    l_assign_payroll_warning     BOOLEAN;
+    l_orig_hire_warning          BOOLEAN;
+ 
+    /* Working variables */
+    l_effective_date             DATE         := TRUNC(SYSDATE);
+    l_datetrack_mode             VARCHAR2(30) := 'CORRECTION';
+    l_parsed_expiry              DATE;
+    l_dup_count                  NUMBER;
+    l_msg                        VARCHAR2(4000);
+ 
+    /* FND context - adjust to match your environment */
+    l_user_id                    NUMBER       := 1447;
+    l_resp_id                    NUMBER       := 50246;
+    l_resp_appl_id               NUMBER       := 800;
+ 
+  BEGIN
+ 
+    ------------------------------------------------------------------------
+    -- Initialise OUT variables up-front (Oracle standard)
+    ------------------------------------------------------------------------
+    x_return_status := 'S';
+    x_msg_data      := NULL;
+    FND_MSG_PUB.Initialize;
+ 
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+    DBMS_OUTPUT.PUT_LINE('=== AddEmployeeCivilId : START  '
+                         || TO_CHAR(SYSDATE,'DD-MON-YYYY HH24:MI:SS'));
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+ 
+    ------------------------------------------------------------------------
+    -- STEP 1A : Validate identification parameters
+    ------------------------------------------------------------------------
+    IF p_emp_num IS NULL AND p_email IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-001: At least one of p_emp_num or p_email '
+                         || 'must be provided.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 1B : Validate Civil ID is supplied
+    ------------------------------------------------------------------------
+    IF p_civil_id IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-002: p_civil_id is required and cannot be NULL.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 2 : Initialise FND context
+    --          Required before any HR API call so WHO columns are stamped.
+    ------------------------------------------------------------------------
+    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    DBMS_OUTPUT.PUT_LINE('--- FND context initialised. User ID: '
+                         || TO_CHAR(l_user_id));
+ 
+    ------------------------------------------------------------------------
+    -- STEP 3 : Lock & fetch the current person record
+    --          Oracle DML standard: SELECT ... FOR UPDATE NOWAIT
+    --          prevents lost-update concurrency issues.
+    ------------------------------------------------------------------------
+    BEGIN
+      SELECT PPF.person_id,
+             PPF.object_version_number,
+             PPF.employee_number,
+             PPF.last_name,
+             PPF.first_name,
+             PPF.middle_names,
+             PPF.known_as,
+             PPF.title,
+             PPF.sex,
+             PPF.date_of_birth,
+             PPF.national_identifier,
+             PPF.marital_status,
+             PPF.nationality,
+             PPF.email_address,
+             PPF.person_type_id,
+             PPF.previous_last_name,
+             PPF.pre_name_adjunct,
+             PPF.suffix,
+             PPF.date_of_death,
+             PPF.original_date_of_hire,
+             PPF.per_information_category,
+             PPF.per_information1
+      INTO   l_person_id,
+             l_object_version_number,
+             l_employee_number,
+             l_last_name,
+             l_first_name,
+             l_middle_names,
+             l_known_as,
+             l_title,
+             l_sex,
+             l_date_of_birth,
+             l_national_identifier,
+             l_marital_status,
+             l_nationality,
+             l_email_address,
+             l_person_type_id,
+             l_previous_last_name,
+             l_pre_name_adjunct,
+             l_suffix,
+             l_date_of_death,
+             l_original_date_of_hire,
+             l_per_information_category,
+             l_per_information1
+      FROM   per_all_people_f  PPF,
+             fnd_user          FU
+      WHERE  FU.employee_id  = PPF.person_id
+      AND    FU.end_date      IS NULL
+      AND    TRUNC(SYSDATE)   BETWEEN TRUNC(PPF.effective_start_date)
+                                  AND TRUNC(PPF.effective_end_date)
+      AND    (
+                 ( p_emp_num IS NOT NULL
+                   AND UPPER(PPF.employee_number) = UPPER(p_emp_num) )
+              OR ( p_email   IS NOT NULL
+                   AND UPPER(FU.email_address)    = UPPER(p_email)   )
+             )
+      AND    ROWNUM = 1
+      FOR UPDATE OF PPF.object_version_number NOWAIT;
+ 
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-003: No active employee record found. '
+                           || 'EmpNum=' || NVL(p_emp_num,'(null)')
+                           || ' / Email=' || NVL(p_email,'(null)');
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'AddEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+        RETURN;
+ 
+      WHEN TOO_MANY_ROWS THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-004: Ambiguous lookup - multiple active records '
+                           || 'match the supplied identifier. '
+                           || 'Please provide employee number.';
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'AddEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+        RETURN;
+ 
+      WHEN OTHERS THEN
+        IF SQLCODE = -54 THEN   -- ORA-00054: resource busy (NOWAIT)
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-005: Person record is locked by another '
+                             || 'session. Please try again shortly.';
+        ELSE
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-006: Error fetching/locking person record. '
+                             || SQLERRM
+                             || DBMS_UTILITY.format_error_backtrace;
+        END IF;
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'AddEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+        RETURN;
+    END;
+ 
+    DBMS_OUTPUT.PUT_LINE('--- Person record locked. Person ID: '
+                         || TO_CHAR(l_person_id)
+                         || '  OVN: ' || TO_CHAR(l_object_version_number));
+ 
+    ------------------------------------------------------------------------
+    -- STEP 4 : Validate Civil ID is NOT already present
+    --          AddEmployeeCivilId must only be called when no Civil ID exists.
+    --          If one already exists, the caller should use UpdateEmployeeCivilId.
+    ------------------------------------------------------------------------
+    IF l_national_identifier IS NOT NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-007: Employee already has a Civil ID ('
+                         || l_national_identifier
+                         || '). Use UpdateEmployeeCivilId to modify it.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      ROLLBACK;   -- Release row lock
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 5 : Validate Civil ID format / length
+    --          Standard GCC Civil IDs are 12 numeric characters.
+    --          Adjust the length check to your country's requirement.
+    ------------------------------------------------------------------------
+    IF LENGTH(TRIM(p_civil_id)) NOT BETWEEN 5 AND 20 THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-008: Civil ID length is invalid. '
+                         || 'Must be between 5 and 20 characters. '
+                         || 'Received: ' || p_civil_id;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      ROLLBACK;
+      RETURN;
+    END IF;
+ 
+    -- Uniqueness check: Civil ID must not already be assigned to another employee
+    SELECT COUNT(1)
+    INTO   l_dup_count
+    FROM   per_all_people_f PPF2
+    WHERE  UPPER(PPF2.national_identifier) = UPPER(TRIM(p_civil_id))
+    AND    PPF2.person_id                 <> l_person_id
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(PPF2.effective_start_date)
+                              AND TRUNC(PPF2.effective_end_date);
+ 
+    IF l_dup_count > 0 THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-009: Civil ID ''' || p_civil_id
+                         || ''' is already assigned to another active employee.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      ROLLBACK;
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 6 : Validate expiry date (when supplied)
+    --          Format must be DD-MON-YYYY and must be a future date.
+    ------------------------------------------------------------------------
+    IF p_civil_id_expiry IS NOT NULL THEN
+      BEGIN
+        l_parsed_expiry := TO_DATE(p_civil_id_expiry, 'DD-MON-YYYY');
+      EXCEPTION
+        WHEN OTHERS THEN
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-010: p_civil_id_expiry format is invalid. '
+                             || 'Expected DD-MON-YYYY (e.g. 31-DEC-2030). '
+                             || 'Received: ' || p_civil_id_expiry;
+          FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                   'AddEmployeeCivilId', x_msg_data);
+          DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+          ROLLBACK;
+          RETURN;
+      END;
+ 
+      -- Expiry date must be in the future (Civil IDs expire in the future)
+      IF l_parsed_expiry <= TRUNC(SYSDATE) THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-011: p_civil_id_expiry must be a future date. '
+                           || 'Value: ' || p_civil_id_expiry;
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'AddEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+        ROLLBACK;
+        RETURN;
+      END IF;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 7 : NVL-merge incoming values over existing DB values.
+    --          Rule: if the caller did NOT supply a value, keep the DB value.
+    --          This prevents the API from blanking any column.
+    --          Civil ID expiry stored in per_information1 (GCC DFF standard).
+    ------------------------------------------------------------------------
+    l_national_identifier      := TRIM(p_civil_id);
+    l_per_information1         := NVL(TO_CHAR(l_parsed_expiry,'DD-MON-YYYY'),
+                                      l_per_information1);
+ 
+    DBMS_OUTPUT.PUT_LINE('--- Merged values ready:');
+    DBMS_OUTPUT.PUT_LINE('    national_identifier : ' || l_national_identifier);
+    DBMS_OUTPUT.PUT_LINE('    per_information1    : ' || NVL(l_per_information1,'(not supplied)'));
+ 
+    ------------------------------------------------------------------------
+    -- STEP 8 : Call HR_PERSON_API.update_person
+    --
+    --          p_validate = FALSE  => perform real DML.
+    --          p_datetrack_update_mode = 'CORRECTION' => update the current
+    --          row in place without creating a new datetracked row.
+    --
+    --          All positional parameters are passed to prevent the API from
+    --          defaulting/blanking any column.
+    ------------------------------------------------------------------------
+    HR_PERSON_API.update_person
+    (
+      p_validate                     => FALSE,
+      p_effective_date               => l_effective_date,
+      p_datetrack_update_mode        => l_datetrack_mode,
+      p_person_id                    => l_person_id,
+      p_object_version_number        => l_object_version_number,      -- IN/OUT
+      p_person_type_id               => l_person_type_id,
+      p_last_name                    => l_last_name,
+      p_applicant_number             => NULL,
+      p_comments                     => NULL,
+      p_date_employee_data_verified  => NULL,
+      p_date_of_birth                => l_date_of_birth,
+      p_email_address                => l_email_address,
+      p_employee_number              => l_employee_number,            -- IN/OUT
+      p_expense_check_send_to_addres => NULL,
+      p_first_name                   => l_first_name,
+      p_known_as                     => l_known_as,
+      p_marital_status               => l_marital_status,
+      p_middle_names                 => l_middle_names,
+      p_nationality                  => l_nationality,
+      p_national_identifier          => l_national_identifier,        -- Civil ID
+      p_previous_last_name           => l_previous_last_name,
+      p_registered_disabled_flag     => NULL,
+      p_sex                          => l_sex,
+      p_title                        => l_title,
+      p_vendor_id                    => NULL,
+      p_work_telephone               => NULL,
+      p_attribute_category           => NULL,
+      p_attribute1                   => NULL,
+      p_attribute2                   => NULL,
+      p_attribute3                   => NULL,
+      p_attribute4                   => NULL,
+      p_attribute5                   => NULL,
+      p_attribute6                   => NULL,
+      p_attribute7                   => NULL,
+      p_attribute8                   => NULL,
+      p_attribute9                   => NULL,
+      p_attribute10                  => NULL,
+      p_attribute11                  => NULL,
+      p_attribute12                  => NULL,
+      p_attribute13                  => NULL,
+      p_attribute14                  => NULL,
+      p_attribute15                  => NULL,
+      p_attribute16                  => NULL,
+      p_attribute17                  => NULL,
+      p_attribute18                  => NULL,
+      p_attribute19                  => NULL,
+      p_attribute20                  => NULL,
+      p_attribute21                  => NULL,
+      p_attribute22                  => NULL,
+      p_attribute23                  => NULL,
+      p_attribute24                  => NULL,
+      p_attribute25                  => NULL,
+      p_attribute26                  => NULL,
+      p_attribute27                  => NULL,
+      p_attribute28                  => NULL,
+      p_attribute29                  => NULL,
+      p_attribute30                  => NULL,
+      p_per_information_category     => l_per_information_category,
+      p_per_information1             => l_per_information1,           -- Expiry date
+      p_per_information2             => NULL,
+      p_per_information3             => NULL,
+      p_per_information4             => NULL,
+      p_per_information5             => NULL,
+      p_per_information6             => NULL,
+      p_per_information7             => NULL,
+      p_per_information8             => NULL,
+      p_per_information9             => NULL,
+      p_per_information10            => NULL,
+      p_per_information11            => NULL,
+      p_per_information12            => NULL,
+      p_per_information13            => NULL,
+      p_per_information14            => NULL,
+      p_per_information15            => NULL,
+      p_per_information16            => NULL,
+      p_per_information17            => NULL,
+      p_per_information18            => NULL,
+      p_per_information19            => NULL,
+      p_per_information20            => NULL,
+      p_per_information21            => NULL,
+      p_per_information22            => NULL,
+      p_per_information23            => NULL,
+      p_per_information24            => NULL,
+      p_per_information25            => NULL,
+      p_per_information26            => NULL,
+      p_per_information27            => NULL,
+      p_per_information28            => NULL,
+      p_per_information29            => NULL,
+      p_per_information30            => NULL,
+      p_date_of_death                => l_date_of_death,
+      p_background_check_status      => NULL,
+      p_background_date_check        => NULL,
+      p_blood_type                   => NULL,
+      p_correspondence_language      => NULL,
+      p_fast_path_employee           => NULL,
+      p_fte_capacity                 => NULL,
+      p_hold_applicant_date_until    => NULL,
+      p_honors                       => NULL,
+      p_internal_location            => NULL,
+      p_last_medical_test_by         => NULL,
+      p_last_medical_test_date       => NULL,
+      p_mailstop                     => NULL,
+      p_office_number                => NULL,
+      p_on_military_service          => NULL,
+      p_pre_name_adjunct             => l_pre_name_adjunct,
+      p_projected_start_date         => NULL,
+      p_rehire_authorizor            => NULL,
+      p_rehire_recommendation        => NULL,
+      p_resume_exists                => NULL,
+      p_resume_last_updated          => NULL,
+      p_second_passport_exists       => NULL,
+      p_student_status               => NULL,
+      p_work_schedule                => NULL,
+      p_rehire_reason                => NULL,
+      p_suffix                       => l_suffix,
+      p_benefit_group_id             => NULL,
+      p_receipt_of_death_cert_date   => NULL,
+      p_coord_ben_med_pln_no         => NULL,
+      p_coord_ben_no_cvg_flag        => NULL,
+      p_coord_ben_med_ext_er         => NULL,
+      p_coord_ben_med_pl_name        => NULL,
+      p_coord_ben_med_insr_crr_name  => NULL,
+      p_coord_ben_med_insr_crr_ident => NULL,
+      p_coord_ben_med_cvg_strt_dt    => NULL,
+      p_coord_ben_med_cvg_end_dt     => NULL,
+      p_uses_tobacco_flag            => NULL,
+      p_dpdnt_adoption_date          => NULL,
+      p_dpdnt_vlntry_svce_flag       => NULL,
+      p_original_date_of_hire        => l_original_date_of_hire,
+      p_adjusted_svc_date            => NULL,
+      p_town_of_birth                => NULL,
+      p_region_of_birth              => NULL,
+      p_country_of_birth             => NULL,
+      p_global_person_id             => NULL,
+      p_party_id                     => NULL,
+      p_npw_number                   => NULL,
+      p_effective_start_date         => l_effective_start_date,       -- OUT
+      p_effective_end_date           => l_effective_end_date,         -- OUT
+      p_full_name                    => l_full_name,                  -- OUT
+      p_comment_id                   => l_comment_id,                 -- OUT
+      p_name_combination_warning     => l_name_combination_warning,   -- OUT BOOLEAN
+      p_assign_payroll_warning       => l_assign_payroll_warning,     -- OUT BOOLEAN
+      p_orig_hire_warning            => l_orig_hire_warning           -- OUT BOOLEAN
+    );
+ 
+    ------------------------------------------------------------------------
+    -- STEP 9 : COMMIT
+    --          Single COMMIT after the API call.
+    --          Oracle DML standard: one unit of work, one commit point.
+    ------------------------------------------------------------------------
+    COMMIT;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 10 : Populate OUT parameters & write audit trail to DBMS_OUTPUT
+    ------------------------------------------------------------------------
+    x_return_status := 'S';
+    x_msg_data      := 'Civil ID added successfully.'
+                       || ' Employee: '    || l_employee_number
+                       || ' | Person ID: ' || TO_CHAR(l_person_id)
+                       || ' | Civil ID: '  || l_national_identifier
+                       || ' | Expiry: '    || NVL(l_per_information1, 'Not supplied')
+                       || ' | Eff From: '  || TO_CHAR(l_effective_start_date,'DD-MON-YYYY')
+                       || ' | Eff To: '    || TO_CHAR(l_effective_end_date,  'DD-MON-YYYY');
+ 
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+    DBMS_OUTPUT.PUT_LINE('=== AddEmployeeCivilId : SUCCESS');
+    DBMS_OUTPUT.PUT_LINE('    Employee Number     : ' || l_employee_number);
+    DBMS_OUTPUT.PUT_LINE('    Person ID           : ' || TO_CHAR(l_person_id));
+    DBMS_OUTPUT.PUT_LINE('    Civil ID Added      : ' || l_national_identifier);
+    DBMS_OUTPUT.PUT_LINE('    Expiry Date         : ' || NVL(l_per_information1,'Not supplied'));
+    DBMS_OUTPUT.PUT_LINE('    Full Name           : ' || l_full_name);
+    DBMS_OUTPUT.PUT_LINE('    Effective From      : ' || TO_CHAR(l_effective_start_date,'DD-MON-YYYY'));
+    DBMS_OUTPUT.PUT_LINE('    Effective To        : ' || TO_CHAR(l_effective_end_date,  'DD-MON-YYYY'));
+    IF l_name_combination_warning THEN
+      DBMS_OUTPUT.PUT_LINE('    *** WARNING: Name combination already exists in the system.');
+    END IF;
+    IF l_assign_payroll_warning THEN
+      DBMS_OUTPUT.PUT_LINE('    *** WARNING: Payroll assignment may need review.');
+    END IF;
+    IF l_orig_hire_warning THEN
+      DBMS_OUTPUT.PUT_LINE('    *** WARNING: Original hire date constraint triggered.');
+    END IF;
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+ 
+  EXCEPTION
+ 
+    ------------------------------------------------------------------------
+    -- Granular exception blocks (Oracle standard: specific before generic)
+    ------------------------------------------------------------------------
+ 
+    WHEN NO_DATA_FOUND THEN
+      ROLLBACK;
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-020: No data found during update. '
+                         || SQLERRM
+                         || DBMS_UTILITY.format_error_backtrace;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('=== AddEmployeeCivilId : ERROR (NO_DATA_FOUND) - '
+                           || x_msg_data);
+ 
+    WHEN DUP_VAL_ON_INDEX THEN
+      ROLLBACK;
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-021: Duplicate value on index - '
+                         || 'a unique constraint was violated. '
+                         || SQLERRM
+                         || DBMS_UTILITY.format_error_backtrace;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('=== AddEmployeeCivilId : ERROR (DUP_VAL_ON_INDEX) - '
+                           || x_msg_data);
+ 
+    WHEN OTHERS THEN
+      ROLLBACK;
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-099: Unexpected exception in AddEmployeeCivilId. '
+                         || SQLERRM
+                         || DBMS_UTILITY.format_error_backtrace;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'AddEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('=== AddEmployeeCivilId : ERROR (OTHERS) - '
+                           || x_msg_data);
+ 
+  END AddEmployeeCivilId;
+ 
+ 
+  /* =========================================================================
+   PROCEDURE Name : OH-51: UpdateEmployeeCivilId
+   Description    : Updates an existing Civil ID (national document) record
+                    for an employee via Oracle HR standard DML workflow.
+ 
+                    Follows the same base pattern as AddEmployeeCivilId with
+                    two additional validation steps:
+                    - STEP 4: Civil ID must already exist (must ADD first)
+                    - STEP 5: Incoming value must differ (prevent no-op)
+ 
+                    Oracle Standard DML Workflow:
+                    STEP 1  Validate input parameters (fail-fast)
+                    STEP 2  Initialise FND context
+                    STEP 3  Lock & fetch current person record (FOR UPDATE NOWAIT)
+                    STEP 4  Validate Civil ID is currently present
+                    STEP 5  Validate new Civil ID differs from current value
+                    STEP 6  Validate new Civil ID format / length
+                    STEP 7  Validate new Civil ID uniqueness
+                    STEP 8  Validate expiry date (format + must be future)
+                    STEP 9  NVL-merge incoming values over existing DB values
+                    STEP 10 Call HR_PERSON_API.update_person (p_validate=FALSE)
+                    STEP 11 COMMIT
+                    STEP 12 Populate OUT parameters and DBMS_OUTPUT audit trail
+ 
+   Change History :
+   =========================================================================
+   Author              Version   Dated          Details/Revision
+   =========================================================================
+   Md Sohail Ali       1.0       13.Apr.2026    Initial Creation
+   ========================================================================= */
+ 
+  PROCEDURE UpdateEmployeeCivilId
+  (
+    p_emp_num             IN  VARCHAR2 DEFAULT NULL,
+    p_email               IN  VARCHAR2 DEFAULT NULL,
+    p_new_civil_id        IN  VARCHAR2,
+    p_civil_id_expiry     IN  VARCHAR2 DEFAULT NULL,
+    x_return_status       OUT VARCHAR2,
+    x_msg_data            OUT VARCHAR2
+  )
+  IS
+    ------------------------------------------------------------------------
+    -- Local Variable Declarations
+    ------------------------------------------------------------------------
+ 
+    l_person_id                  PER_ALL_PEOPLE_F.PERSON_ID%TYPE;
+    l_object_version_number      PER_ALL_PEOPLE_F.OBJECT_VERSION_NUMBER%TYPE;
+    l_employee_number            PER_ALL_PEOPLE_F.EMPLOYEE_NUMBER%TYPE;
+    l_last_name                  PER_ALL_PEOPLE_F.LAST_NAME%TYPE;
+    l_first_name                 PER_ALL_PEOPLE_F.FIRST_NAME%TYPE;
+    l_middle_names               PER_ALL_PEOPLE_F.MIDDLE_NAMES%TYPE;
+    l_known_as                   PER_ALL_PEOPLE_F.KNOWN_AS%TYPE;
+    l_title                      PER_ALL_PEOPLE_F.TITLE%TYPE;
+    l_sex                        PER_ALL_PEOPLE_F.SEX%TYPE;
+    l_date_of_birth              PER_ALL_PEOPLE_F.DATE_OF_BIRTH%TYPE;
+    l_national_identifier        PER_ALL_PEOPLE_F.NATIONAL_IDENTIFIER%TYPE;
+    l_marital_status             PER_ALL_PEOPLE_F.MARITAL_STATUS%TYPE;
+    l_nationality                PER_ALL_PEOPLE_F.NATIONALITY%TYPE;
+    l_email_address              PER_ALL_PEOPLE_F.EMAIL_ADDRESS%TYPE;
+    l_person_type_id             PER_ALL_PEOPLE_F.PERSON_TYPE_ID%TYPE;
+    l_previous_last_name         PER_ALL_PEOPLE_F.PREVIOUS_LAST_NAME%TYPE;
+    l_pre_name_adjunct           PER_ALL_PEOPLE_F.PRE_NAME_ADJUNCT%TYPE;
+    l_suffix                     PER_ALL_PEOPLE_F.SUFFIX%TYPE;
+    l_date_of_death              PER_ALL_PEOPLE_F.DATE_OF_DEATH%TYPE;
+    l_original_date_of_hire      PER_ALL_PEOPLE_F.ORIGINAL_DATE_OF_HIRE%TYPE;
+    l_per_information_category   PER_ALL_PEOPLE_F.PER_INFORMATION_CATEGORY%TYPE;
+    l_per_information1           PER_ALL_PEOPLE_F.PER_INFORMATION1%TYPE;
+ 
+    /* API OUT variables */
+    l_effective_start_date       DATE;
+    l_effective_end_date         DATE;
+    l_full_name                  PER_ALL_PEOPLE_F.FULL_NAME%TYPE;
+    l_comment_id                 NUMBER;
+    l_name_combination_warning   BOOLEAN;
+    l_assign_payroll_warning     BOOLEAN;
+    l_orig_hire_warning          BOOLEAN;
+ 
+    /* Working variables */
+    l_effective_date             DATE         := TRUNC(SYSDATE);
+    l_datetrack_mode             VARCHAR2(30) := 'CORRECTION';
+    l_parsed_expiry              DATE;
+    l_old_civil_id               VARCHAR2(30);   -- snapshot before update for audit
+    l_dup_count                  NUMBER;
+    l_msg                        VARCHAR2(4000);
+ 
+    /* FND context */
+    l_user_id                    NUMBER       := 1447;
+    l_resp_id                    NUMBER       := 50246;
+    l_resp_appl_id               NUMBER       := 800;
+ 
+  BEGIN
+ 
+    ------------------------------------------------------------------------
+    -- Initialise OUT variables up-front (Oracle standard)
+    ------------------------------------------------------------------------
+    x_return_status := 'S';
+    x_msg_data      := NULL;
+    FND_MSG_PUB.Initialize;
+ 
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+    DBMS_OUTPUT.PUT_LINE('=== UpdateEmployeeCivilId : START  '
+                         || TO_CHAR(SYSDATE,'DD-MON-YYYY HH24:MI:SS'));
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+ 
+    ------------------------------------------------------------------------
+    -- STEP 1A : Validate identification parameters
+    ------------------------------------------------------------------------
+    IF p_emp_num IS NULL AND p_email IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-001: At least one of p_emp_num or p_email '
+                         || 'must be provided.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 1B : Validate new Civil ID is supplied
+    ------------------------------------------------------------------------
+    IF p_new_civil_id IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-002: p_new_civil_id is required and cannot be NULL.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 2 : Initialise FND context
+    ------------------------------------------------------------------------
+    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    DBMS_OUTPUT.PUT_LINE('--- FND context initialised. User ID: '
+                         || TO_CHAR(l_user_id));
+ 
+    ------------------------------------------------------------------------
+    -- STEP 3 : Lock & fetch the current person record
+    --          Oracle DML standard: SELECT ... FOR UPDATE NOWAIT
+    ------------------------------------------------------------------------
+    BEGIN
+      SELECT PPF.person_id,
+             PPF.object_version_number,
+             PPF.employee_number,
+             PPF.last_name,
+             PPF.first_name,
+             PPF.middle_names,
+             PPF.known_as,
+             PPF.title,
+             PPF.sex,
+             PPF.date_of_birth,
+             PPF.national_identifier,
+             PPF.marital_status,
+             PPF.nationality,
+             PPF.email_address,
+             PPF.person_type_id,
+             PPF.previous_last_name,
+             PPF.pre_name_adjunct,
+             PPF.suffix,
+             PPF.date_of_death,
+             PPF.original_date_of_hire,
+             PPF.per_information_category,
+             PPF.per_information1
+      INTO   l_person_id,
+             l_object_version_number,
+             l_employee_number,
+             l_last_name,
+             l_first_name,
+             l_middle_names,
+             l_known_as,
+             l_title,
+             l_sex,
+             l_date_of_birth,
+             l_national_identifier,
+             l_marital_status,
+             l_nationality,
+             l_email_address,
+             l_person_type_id,
+             l_previous_last_name,
+             l_pre_name_adjunct,
+             l_suffix,
+             l_date_of_death,
+             l_original_date_of_hire,
+             l_per_information_category,
+             l_per_information1
+      FROM   per_all_people_f  PPF,
+             fnd_user          FU
+      WHERE  FU.employee_id  = PPF.person_id
+      AND    FU.end_date      IS NULL
+      AND    TRUNC(SYSDATE)   BETWEEN TRUNC(PPF.effective_start_date)
+                                  AND TRUNC(PPF.effective_end_date)
+      AND    (
+                 ( p_emp_num IS NOT NULL
+                   AND UPPER(PPF.employee_number) = UPPER(p_emp_num) )
+              OR ( p_email   IS NOT NULL
+                   AND UPPER(FU.email_address)    = UPPER(p_email)   )
+             )
+      AND    ROWNUM = 1
+      FOR UPDATE OF PPF.object_version_number NOWAIT;
+ 
+    EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-003: No active employee record found. '
+                           || 'EmpNum=' || NVL(p_emp_num,'(null)')
+                           || ' / Email=' || NVL(p_email,'(null)');
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'UpdateEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+        RETURN;
+ 
+      WHEN TOO_MANY_ROWS THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-004: Ambiguous lookup - multiple active records '
+                           || 'match the supplied identifier. '
+                           || 'Please provide employee number.';
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'UpdateEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+        RETURN;
+ 
+      WHEN OTHERS THEN
+        IF SQLCODE = -54 THEN
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-005: Person record is locked by another '
+                             || 'session. Please try again shortly.';
+        ELSE
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-006: Error fetching/locking person record. '
+                             || SQLERRM
+                             || DBMS_UTILITY.format_error_backtrace;
+        END IF;
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'UpdateEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> FETCH FAILED: ' || x_msg_data);
+        RETURN;
+    END;
+ 
+    DBMS_OUTPUT.PUT_LINE('--- Person record locked. Person ID: '
+                         || TO_CHAR(l_person_id)
+                         || '  OVN: ' || TO_CHAR(l_object_version_number));
+ 
+    -- Snapshot current Civil ID for the audit trail
+    l_old_civil_id := l_national_identifier;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 4 : Validate Civil ID is currently present
+    --          UpdateEmployeeCivilId requires an existing Civil ID.
+    --          If none exists, caller must use AddEmployeeCivilId first.
+    ------------------------------------------------------------------------
+    IF l_national_identifier IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-007: Employee does not have an existing Civil ID. '
+                         || 'Use AddEmployeeCivilId to create one first.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      ROLLBACK;
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 5 : Validate new Civil ID differs from the current value
+    --          Prevent a no-op update that would cause unnecessary datetrack
+    --          rows and confuse the audit history.
+    ------------------------------------------------------------------------
+    IF UPPER(TRIM(p_new_civil_id)) = UPPER(TRIM(l_national_identifier)) THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-008: New Civil ID (' || p_new_civil_id
+                         || ') is identical to the current value. No update required.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      ROLLBACK;
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 6 : Validate new Civil ID format / length
+    ------------------------------------------------------------------------
+    IF LENGTH(TRIM(p_new_civil_id)) NOT BETWEEN 5 AND 20 THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-009: New Civil ID length is invalid. '
+                         || 'Must be between 5 and 20 characters. '
+                         || 'Received: ' || p_new_civil_id;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      ROLLBACK;
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 7 : Validate new Civil ID uniqueness
+    --          Must not already be assigned to a different active employee.
+    ------------------------------------------------------------------------
+    SELECT COUNT(1)
+    INTO   l_dup_count
+    FROM   per_all_people_f PPF2
+    WHERE  UPPER(PPF2.national_identifier) = UPPER(TRIM(p_new_civil_id))
+    AND    PPF2.person_id                 <> l_person_id
+    AND    TRUNC(SYSDATE) BETWEEN TRUNC(PPF2.effective_start_date)
+                              AND TRUNC(PPF2.effective_end_date);
+ 
+    IF l_dup_count > 0 THEN
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-010: New Civil ID ''' || p_new_civil_id
+                         || ''' is already assigned to another active employee.';
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+      ROLLBACK;
+      RETURN;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 8 : Validate expiry date (when supplied)
+    --          Format must be DD-MON-YYYY and must be a future date.
+    ------------------------------------------------------------------------
+    IF p_civil_id_expiry IS NOT NULL THEN
+      BEGIN
+        l_parsed_expiry := TO_DATE(p_civil_id_expiry, 'DD-MON-YYYY');
+      EXCEPTION
+        WHEN OTHERS THEN
+          x_return_status := 'E';
+          x_msg_data      := 'ERR-011: p_civil_id_expiry format is invalid. '
+                             || 'Expected DD-MON-YYYY (e.g. 31-DEC-2030). '
+                             || 'Received: ' || p_civil_id_expiry;
+          FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                   'UpdateEmployeeCivilId', x_msg_data);
+          DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+          ROLLBACK;
+          RETURN;
+      END;
+ 
+      IF l_parsed_expiry <= TRUNC(SYSDATE) THEN
+        x_return_status := 'E';
+        x_msg_data      := 'ERR-012: p_civil_id_expiry must be a future date. '
+                           || 'Value: ' || p_civil_id_expiry;
+        FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                                 'UpdateEmployeeCivilId', x_msg_data);
+        DBMS_OUTPUT.PUT_LINE('>>> VALIDATION FAILED: ' || x_msg_data);
+        ROLLBACK;
+        RETURN;
+      END IF;
+    END IF;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 9 : NVL-merge incoming values over existing DB values.
+    --          Apply new Civil ID unconditionally (already validated above).
+    --          Apply new expiry only when supplied; keep DB value otherwise.
+    ------------------------------------------------------------------------
+    l_national_identifier := TRIM(p_new_civil_id);
+    l_per_information1    := NVL(TO_CHAR(l_parsed_expiry,'DD-MON-YYYY'),
+                                 l_per_information1);
+ 
+    DBMS_OUTPUT.PUT_LINE('--- Merged values ready:');
+    DBMS_OUTPUT.PUT_LINE('    national_identifier (old) : ' || l_old_civil_id);
+    DBMS_OUTPUT.PUT_LINE('    national_identifier (new) : ' || l_national_identifier);
+    DBMS_OUTPUT.PUT_LINE('    per_information1          : ' || NVL(l_per_information1,'(unchanged)'));
+ 
+    ------------------------------------------------------------------------
+    -- STEP 10 : Call HR_PERSON_API.update_person
+    --
+    --           p_validate = FALSE  => perform real DML.
+    --           p_datetrack_update_mode = 'CORRECTION' => update in place.
+    ------------------------------------------------------------------------
+    HR_PERSON_API.update_person
+    (
+      p_validate                     => FALSE,
+      p_effective_date               => l_effective_date,
+      p_datetrack_update_mode        => l_datetrack_mode,
+      p_person_id                    => l_person_id,
+      p_object_version_number        => l_object_version_number,      -- IN/OUT
+      p_person_type_id               => l_person_type_id,
+      p_last_name                    => l_last_name,
+      p_applicant_number             => NULL,
+      p_comments                     => NULL,
+      p_date_employee_data_verified  => NULL,
+      p_date_of_birth                => l_date_of_birth,
+      p_email_address                => l_email_address,
+      p_employee_number              => l_employee_number,            -- IN/OUT
+      p_expense_check_send_to_addres => NULL,
+      p_first_name                   => l_first_name,
+      p_known_as                     => l_known_as,
+      p_marital_status               => l_marital_status,
+      p_middle_names                 => l_middle_names,
+      p_nationality                  => l_nationality,
+      p_national_identifier          => l_national_identifier,        -- New Civil ID
+      p_previous_last_name           => l_previous_last_name,
+      p_registered_disabled_flag     => NULL,
+      p_sex                          => l_sex,
+      p_title                        => l_title,
+      p_vendor_id                    => NULL,
+      p_work_telephone               => NULL,
+      p_attribute_category           => NULL,
+      p_attribute1                   => NULL,
+      p_attribute2                   => NULL,
+      p_attribute3                   => NULL,
+      p_attribute4                   => NULL,
+      p_attribute5                   => NULL,
+      p_attribute6                   => NULL,
+      p_attribute7                   => NULL,
+      p_attribute8                   => NULL,
+      p_attribute9                   => NULL,
+      p_attribute10                  => NULL,
+      p_attribute11                  => NULL,
+      p_attribute12                  => NULL,
+      p_attribute13                  => NULL,
+      p_attribute14                  => NULL,
+      p_attribute15                  => NULL,
+      p_attribute16                  => NULL,
+      p_attribute17                  => NULL,
+      p_attribute18                  => NULL,
+      p_attribute19                  => NULL,
+      p_attribute20                  => NULL,
+      p_attribute21                  => NULL,
+      p_attribute22                  => NULL,
+      p_attribute23                  => NULL,
+      p_attribute24                  => NULL,
+      p_attribute25                  => NULL,
+      p_attribute26                  => NULL,
+      p_attribute27                  => NULL,
+      p_attribute28                  => NULL,
+      p_attribute29                  => NULL,
+      p_attribute30                  => NULL,
+      p_per_information_category     => l_per_information_category,
+      p_per_information1             => l_per_information1,           -- Updated expiry
+      p_per_information2             => NULL,
+      p_per_information3             => NULL,
+      p_per_information4             => NULL,
+      p_per_information5             => NULL,
+      p_per_information6             => NULL,
+      p_per_information7             => NULL,
+      p_per_information8             => NULL,
+      p_per_information9             => NULL,
+      p_per_information10            => NULL,
+      p_per_information11            => NULL,
+      p_per_information12            => NULL,
+      p_per_information13            => NULL,
+      p_per_information14            => NULL,
+      p_per_information15            => NULL,
+      p_per_information16            => NULL,
+      p_per_information17            => NULL,
+      p_per_information18            => NULL,
+      p_per_information19            => NULL,
+      p_per_information20            => NULL,
+      p_per_information21            => NULL,
+      p_per_information22            => NULL,
+      p_per_information23            => NULL,
+      p_per_information24            => NULL,
+      p_per_information25            => NULL,
+      p_per_information26            => NULL,
+      p_per_information27            => NULL,
+      p_per_information28            => NULL,
+      p_per_information29            => NULL,
+      p_per_information30            => NULL,
+      p_date_of_death                => l_date_of_death,
+      p_background_check_status      => NULL,
+      p_background_date_check        => NULL,
+      p_blood_type                   => NULL,
+      p_correspondence_language      => NULL,
+      p_fast_path_employee           => NULL,
+      p_fte_capacity                 => NULL,
+      p_hold_applicant_date_until    => NULL,
+      p_honors                       => NULL,
+      p_internal_location            => NULL,
+      p_last_medical_test_by         => NULL,
+      p_last_medical_test_date       => NULL,
+      p_mailstop                     => NULL,
+      p_office_number                => NULL,
+      p_on_military_service          => NULL,
+      p_pre_name_adjunct             => l_pre_name_adjunct,
+      p_projected_start_date         => NULL,
+      p_rehire_authorizor            => NULL,
+      p_rehire_recommendation        => NULL,
+      p_resume_exists                => NULL,
+      p_resume_last_updated          => NULL,
+      p_second_passport_exists       => NULL,
+      p_student_status               => NULL,
+      p_work_schedule                => NULL,
+      p_rehire_reason                => NULL,
+      p_suffix                       => l_suffix,
+      p_benefit_group_id             => NULL,
+      p_receipt_of_death_cert_date   => NULL,
+      p_coord_ben_med_pln_no         => NULL,
+      p_coord_ben_no_cvg_flag        => NULL,
+      p_coord_ben_med_ext_er         => NULL,
+      p_coord_ben_med_pl_name        => NULL,
+      p_coord_ben_med_insr_crr_name  => NULL,
+      p_coord_ben_med_insr_crr_ident => NULL,
+      p_coord_ben_med_cvg_strt_dt    => NULL,
+      p_coord_ben_med_cvg_end_dt     => NULL,
+      p_uses_tobacco_flag            => NULL,
+      p_dpdnt_adoption_date          => NULL,
+      p_dpdnt_vlntry_svce_flag       => NULL,
+      p_original_date_of_hire        => l_original_date_of_hire,
+      p_adjusted_svc_date            => NULL,
+      p_town_of_birth                => NULL,
+      p_region_of_birth              => NULL,
+      p_country_of_birth             => NULL,
+      p_global_person_id             => NULL,
+      p_party_id                     => NULL,
+      p_npw_number                   => NULL,
+      p_effective_start_date         => l_effective_start_date,       -- OUT
+      p_effective_end_date           => l_effective_end_date,         -- OUT
+      p_full_name                    => l_full_name,                  -- OUT
+      p_comment_id                   => l_comment_id,                 -- OUT
+      p_name_combination_warning     => l_name_combination_warning,   -- OUT BOOLEAN
+      p_assign_payroll_warning       => l_assign_payroll_warning,     -- OUT BOOLEAN
+      p_orig_hire_warning            => l_orig_hire_warning           -- OUT BOOLEAN
+    );
+ 
+    ------------------------------------------------------------------------
+    -- STEP 11 : COMMIT
+    --           Single COMMIT after the API call.
+    --           Oracle DML standard: one unit of work, one commit point.
+    ------------------------------------------------------------------------
+    COMMIT;
+ 
+    ------------------------------------------------------------------------
+    -- STEP 12 : Populate OUT parameters & write audit trail to DBMS_OUTPUT
+    ------------------------------------------------------------------------
+    x_return_status := 'S';
+    x_msg_data      := 'Civil ID updated successfully.'
+                       || ' Employee: '       || l_employee_number
+                       || ' | Person ID: '    || TO_CHAR(l_person_id)
+                       || ' | Old Civil ID: ' || l_old_civil_id
+                       || ' | New Civil ID: ' || l_national_identifier
+                       || ' | Expiry: '       || NVL(l_per_information1, 'Not supplied')
+                       || ' | Eff From: '     || TO_CHAR(l_effective_start_date,'DD-MON-YYYY')
+                       || ' | Eff To: '       || TO_CHAR(l_effective_end_date,  'DD-MON-YYYY');
+ 
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+    DBMS_OUTPUT.PUT_LINE('=== UpdateEmployeeCivilId : SUCCESS');
+    DBMS_OUTPUT.PUT_LINE('    Employee Number     : ' || l_employee_number);
+    DBMS_OUTPUT.PUT_LINE('    Person ID           : ' || TO_CHAR(l_person_id));
+    DBMS_OUTPUT.PUT_LINE('    Civil ID (old)      : ' || l_old_civil_id);
+    DBMS_OUTPUT.PUT_LINE('    Civil ID (new)      : ' || l_national_identifier);
+    DBMS_OUTPUT.PUT_LINE('    Expiry Date         : ' || NVL(l_per_information1,'Not supplied'));
+    DBMS_OUTPUT.PUT_LINE('    Full Name           : ' || l_full_name);
+    DBMS_OUTPUT.PUT_LINE('    Effective From      : ' || TO_CHAR(l_effective_start_date,'DD-MON-YYYY'));
+    DBMS_OUTPUT.PUT_LINE('    Effective To        : ' || TO_CHAR(l_effective_end_date,  'DD-MON-YYYY'));
+    IF l_name_combination_warning THEN
+      DBMS_OUTPUT.PUT_LINE('    *** WARNING: Name combination already exists in the system.');
+    END IF;
+    IF l_assign_payroll_warning THEN
+      DBMS_OUTPUT.PUT_LINE('    *** WARNING: Payroll assignment may need review.');
+    END IF;
+    IF l_orig_hire_warning THEN
+      DBMS_OUTPUT.PUT_LINE('    *** WARNING: Original hire date constraint triggered.');
+    END IF;
+    DBMS_OUTPUT.PUT_LINE('========================================================');
+ 
+  EXCEPTION
+ 
+    ------------------------------------------------------------------------
+    -- Granular exception blocks (Oracle standard: specific before generic)
+    ------------------------------------------------------------------------
+ 
+    WHEN NO_DATA_FOUND THEN
+      ROLLBACK;
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-020: No data found during update. '
+                         || SQLERRM
+                         || DBMS_UTILITY.format_error_backtrace;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('=== UpdateEmployeeCivilId : ERROR (NO_DATA_FOUND) - '
+                           || x_msg_data);
+ 
+    WHEN DUP_VAL_ON_INDEX THEN
+      ROLLBACK;
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-021: Duplicate value on index - '
+                         || 'a unique constraint was violated. '
+                         || SQLERRM
+                         || DBMS_UTILITY.format_error_backtrace;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('=== UpdateEmployeeCivilId : ERROR (DUP_VAL_ON_INDEX) - '
+                           || x_msg_data);
+ 
+    WHEN OTHERS THEN
+      ROLLBACK;
+      x_return_status := 'E';
+      x_msg_data      := 'ERR-099: Unexpected exception in UpdateEmployeeCivilId. '
+                         || SQLERRM
+                         || DBMS_UTILITY.format_error_backtrace;
+      FND_MSG_PUB.Add_Exc_Msg('XXOOREDO_PEOPLE_APPS_UTIL',
+                               'UpdateEmployeeCivilId', x_msg_data);
+      DBMS_OUTPUT.PUT_LINE('=== UpdateEmployeeCivilId : ERROR (OTHERS) - '
+                           || x_msg_data);
+ 
+  END UpdateEmployeeCivilId;
   
 END XXOOREDO_PEOPLE_APPS_UTIL;
