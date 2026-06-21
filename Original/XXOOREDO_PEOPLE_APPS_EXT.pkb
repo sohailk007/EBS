@@ -1,0 +1,3248 @@
+create or replace PACKAGE BODY XXOOREDO_PEOPLE_APPS_EXT AS
+
+  PROCEDURE GetEmergencyContact (
+      p_emp_num         IN  VARCHAR2 DEFAULT NULL,
+      p_email           IN  VARCHAR2 DEFAULT NULL,
+      p_username        IN  VARCHAR2 DEFAULT NULL,
+      x_return_status   OUT VARCHAR2,
+      x_msg_data        OUT VARCHAR2,
+      p_recordset       OUT SYS_REFCURSOR
+  ) AS
+ 
+      l_person_id   per_all_people_f.person_id%TYPE;
+ 
+  BEGIN
+      x_return_status := 'S';
+      x_msg_data      := NULL;
+ 
+      ------------------------------------------------------------------
+      -- STEP 1 : Validate input - at least one identifier required
+      ------------------------------------------------------------------
+      IF p_emp_num IS NULL AND p_email IS NULL AND p_username IS NULL THEN
+          x_return_status := 'E';
+          x_msg_data      := 'At least one of p_emp_num, p_email or '
+                          || 'p_username must be provided.';
+          RETURN;
+      END IF;
+ 
+      ------------------------------------------------------------------
+      -- STEP 2 : Resolve employee person_id
+      --          (package-standard identification pattern)
+      ------------------------------------------------------------------
+      BEGIN
+          SELECT ppf.person_id
+          INTO   l_person_id
+          FROM   per_all_people_f ppf
+          WHERE  TRUNC(SYSDATE) BETWEEN ppf.effective_start_date
+                                    AND ppf.effective_end_date
+          AND    (   (p_emp_num  IS NOT NULL AND ppf.employee_number = p_emp_num)
+                  OR (p_email    IS NOT NULL AND UPPER(ppf.email_address) = UPPER(p_email))
+                  OR (p_username IS NOT NULL AND ppf.person_id =
+                         (SELECT fu.employee_id
+                          FROM   fnd_user fu
+                          WHERE  fu.user_name = UPPER(p_username)
+                          AND    ROWNUM = 1))
+                 )
+          AND    ROWNUM = 1;
+ 
+      EXCEPTION
+          WHEN NO_DATA_FOUND THEN
+              x_return_status := 'E';
+              x_msg_data      := 'No active employee found for the supplied '
+                              || 'identifier(s).';
+              RETURN;
+      END;
+ 
+      ------------------------------------------------------------------
+      -- STEP 3 : Open cursor - contacts with DEPENDENT_FLAG = 'N'
+      --          (emergency contacts, per requirement)
+      ------------------------------------------------------------------
+      OPEN p_recordset FOR
+          SELECT pcr.contact_relationship_id,
+                 con.person_id              AS contact_person_id,
+                 con.full_name              AS contact_full_name,
+                 con.first_name             AS contact_first_name,
+                 con.last_name              AS contact_last_name,
+                 con.title                  AS contact_title,
+                 con.sex                    AS contact_gender,
+                 TO_CHAR(con.date_of_birth,'DD-MON-YYYY')
+                                            AS contact_date_of_birth,
+                 con.national_identifier    AS contact_civil_id,
+                 pcr.contact_type,
+                 flv.meaning                AS relationship,
+                 pcr.primary_contact_flag,
+                 pcr.dependent_flag,
+                 pcr.beneficiary_flag,
+                 pcr.personal_flag,
+                 TO_CHAR(pcr.date_start,'DD-MON-YYYY')
+                                            AS relationship_start_date,
+                 TO_CHAR(pcr.date_end,  'DD-MON-YYYY')
+                                            AS relationship_end_date,
+                 -- Phone numbers of the contact person
+                 (SELECT ph.phone_number
+                  FROM   per_phones ph
+                  WHERE  ph.parent_id  = con.person_id
+                  AND    ph.parent_table = 'PER_ALL_PEOPLE_F'
+                  AND    ph.phone_type = 'M'                 -- Mobile
+                  AND    TRUNC(SYSDATE) BETWEEN NVL(ph.date_from,TRUNC(SYSDATE))
+                                            AND NVL(ph.date_to,  TRUNC(SYSDATE))
+                  AND    ROWNUM = 1)        AS contact_mobile,
+                 (SELECT ph.phone_number
+                  FROM   per_phones ph
+                  WHERE  ph.parent_id  = con.person_id
+                  AND    ph.parent_table = 'PER_ALL_PEOPLE_F'
+                  AND    ph.phone_type IN ('H1','H')          -- Home
+                  AND    TRUNC(SYSDATE) BETWEEN NVL(ph.date_from,TRUNC(SYSDATE))
+                                            AND NVL(ph.date_to,  TRUNC(SYSDATE))
+                  AND    ROWNUM = 1)        AS contact_home_phone,
+                 con.email_address          AS contact_email
+          FROM   per_contact_relationships pcr,
+                 per_all_people_f          con,
+                 fnd_lookup_values         flv
+          WHERE  pcr.person_id          = l_person_id
+          AND    pcr.contact_person_id  = con.person_id
+          AND    TRUNC(SYSDATE) BETWEEN con.effective_start_date
+                                    AND con.effective_end_date
+          AND    NVL(pcr.dependent_flag,'N') = 'N'        -- << emergency contacts
+          AND    TRUNC(SYSDATE) BETWEEN NVL(pcr.date_start,TRUNC(SYSDATE))
+                                    AND NVL(pcr.date_end,  TRUNC(SYSDATE))
+          AND    flv.lookup_type (+)  = 'CONTACT'
+          AND    flv.lookup_code (+)  = pcr.contact_type
+          AND    flv.language    (+)  = 'US'
+          AND    NVL(flv.enabled_flag,'Y') = 'Y'
+          and    pcr.CONTACT_PERSON_ID in (select CONTACT_PERSON_ID from per_contact_relationships where pcr.person_id = l_person_id and contact_type='EMRG')
+          and    pcr.contact_type != 'EMRG'
+          ORDER  BY pcr.primary_contact_flag DESC NULLS LAST,
+                    con.full_name;
+ 
+  EXCEPTION
+      WHEN OTHERS THEN
+          x_return_status := 'U';
+          x_msg_data      := 'Unexpected error in GetEmergencyContact: '
+                          || SQLERRM;
+          IF p_recordset%ISOPEN THEN
+              CLOSE p_recordset;
+          END IF;
+  END GetEmergencyContact;
+  
+  
+  /* -------------------------------------------------------------------------
+   PRIVATE PROCEDURE : EmergencyContactNotif
+   Description       : Mirrors XXOOREDO_PEOPLE_APPS.DependentNotif (which is
+                       body-private and therefore not callable from this
+                       package). Sends the submitter-FYI + approver
+                       notifications and populates wf_item_activity_statuses
+                       for the HRSSA workflow item.
+ 
+                       Identical behaviour to DependentNotif - only the
+                       PROCESS_DISPLAY_NAME label differs.
+   ------------------------------------------------------------------------- */
+ 
+PROCEDURE EmergencyContactNotif (
+    p_item_key           IN  VARCHAR2,
+    p_username           IN  VARCHAR2,
+    p_display_name       IN  VARCHAR2,
+    p_forward_to_role    IN  VARCHAR2,
+    p_transaction_id     IN  NUMBER,
+    x_first_notif_id     OUT NUMBER
+)
+IS
+    l_nid                   NUMBER;
+    l_act_id_fwd            NUMBER := 176980;
+    l_act_id_appr           NUMBER := 176954;
+    l_context_fwd           VARCHAR2(200);
+    l_context_appr          VARCHAR2(200);
+    l_group_nid             NUMBER;
+    l_first_approver_nid    NUMBER;
+    l_notification_id       NUMBER;
+    l_username              VARCHAR2(100);
+    l_forward_to_role_local VARCHAR2(320);
+BEGIN
+    l_username              := p_username;
+    l_forward_to_role_local := p_forward_to_role;
+ 
+    --------------------------------------------------------
+    -- Build context
+    --------------------------------------------------------
+    l_context_fwd  := 'HRSSA:' || p_item_key || ':' || l_act_id_fwd;
+    l_context_appr := 'HRSSA:' || p_item_key || ':' || l_act_id_appr;
+ 
+    --------------------------------------------------------
+    -- 1. Submitter FYI Notification
+    --------------------------------------------------------
+    l_nid := WF_NOTIFICATION.SEND(
+                 role     => p_username,
+                 msg_type => 'HRSSA',
+                 msg_name => 'HR_EMBD_NTFY_APPROVAL_FWD_MSG'
+             );
+ 
+    BEGIN
+        WF_NOTIFICATION.SETATTRTEXT(l_nid, 'PROCESS_DISPLAY_NAME',
+            'Personal Information - Emergency Contacts');
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    BEGIN
+        WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FORWARD_TO_DISPLAY_NAME', 'HRG Roles');
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    BEGIN
+        WF_NOTIFICATION.SETATTRNUMBER(l_nid, 'TRANSACTION_ID', p_transaction_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    UPDATE wf_notifications
+    SET    callback           = 'WF_ENGINE.CB',
+           context            = l_context_fwd,
+           original_recipient = p_username,
+           from_user          = 'SYSADMIN',
+           to_user            = p_display_name,
+           from_role          = 'SYSADMIN',
+           item_key           = p_item_key,
+           due_date           = SYSDATE + 365,
+           end_date           = NULL,
+           status             = 'OPEN'
+    WHERE  notification_id = l_nid;
+ 
+    l_notification_id := l_nid;
+    x_first_notif_id  := l_nid;
+ 
+    --------------------------------------------------------
+    -- 2. Approver Notifications
+    --------------------------------------------------------
+    l_first_approver_nid := NULL;
+    l_group_nid          := NULL;
+ 
+    FOR r IN (
+        SELECT wu.name, wu.display_name
+        FROM   wf_user_roles ur,
+               wf_users wu
+        WHERE  ur.role_name = p_forward_to_role
+        AND    ur.partition_id NOT IN (9,8,7,6,4)
+        AND    wu.name = ur.user_name
+        AND    wu.status = 'ACTIVE'
+        ORDER BY wu.display_name
+    )
+    LOOP
+        l_nid := WF_NOTIFICATION.SEND(
+                     role     => r.name,
+                     msg_type => 'HRSSA',
+                     msg_name => 'HR_EMBED_RN_NTF_APPR_MSG'
+                 );
+ 
+        IF l_first_approver_nid IS NULL THEN
+            l_first_approver_nid := l_nid;
+            l_group_nid          := l_nid;
+        END IF;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'CREATOR_PERSON_DISPLAY_NAME', p_display_name);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRNUMBER(l_nid, 'TRANSACTION_ID', p_transaction_id);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FORWARD_TO_USERNAME', p_forward_to_role);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FROM_ROLE', p_username);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        UPDATE wf_notifications
+        SET    group_id           = l_group_nid,
+               callback           = 'WF_ENGINE.CB',
+               context            = l_context_appr,
+               original_recipient = r.name,
+               from_user          = p_display_name,
+               to_user            = r.display_name,
+               from_role          = p_username,
+               item_key           = p_item_key,
+               due_date           = SYSDATE + 365,
+               end_date           = NULL,
+               status             = 'OPEN'
+        WHERE  notification_id = l_nid;
+ 
+    END LOOP;
+ 
+    --------------------------------------------------------
+    -- 3. Activity Status population (identical to Dependent flow)
+    --------------------------------------------------------
+    BEGIN
+        DELETE FROM wf_item_activity_statuses WHERE item_key = p_item_key;
+ 
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 43533,  'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 56);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176916, 'COMPLETE',  'EQ',                 NULL,                    NULL,              SYSDATE, SYSDATE, 23);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176954, 'NOTIFIED',  NULL,                 l_forward_to_role_local, l_group_nid,       SYSDATE, SYSDATE, 29);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176968, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 27);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176971, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 21);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176980, 'COMPLETE',  NULL,                 l_username,              l_notification_id, SYSDATE, SYSDATE, 25);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180783, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 20);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180787, 'COMPLETE',  'APPROVAL',           NULL,                    NULL,              SYSDATE, SYSDATE, 18);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180791, 'COMPLETE',  'N',                  NULL,                    NULL,              SYSDATE, SYSDATE, 16);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180796, 'COMPLETE',  'Y',                  NULL,                    NULL,              SYSDATE, SYSDATE, 14);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180798, 'COMPLETE',  'F',                  NULL,                    NULL,              SYSDATE, SYSDATE, 12);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180800, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 10);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183170, 'COMPLETE',  'RESUBMIT',           NULL,                    NULL,              SYSDATE, SYSDATE, 59);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183172, 'COMPLETE',  'HR_NEXT',            NULL,                    NULL,              SYSDATE, SYSDATE, 66);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183176, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE,  9);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183177, 'COMPLETE',  'HR_ADD_CONTACTS',    NULL,                    NULL,              SYSDATE, SYSDATE, 63);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183180, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 69);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183184, 'COMPLETE',  'SUCCESS',            NULL,                    NULL,              SYSDATE, SYSDATE, 61);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183188, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 57);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183740, 'NOTIFIED',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 32);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183748, 'COMPLETE',  'Y',                  NULL,                    NULL,              SYSDATE, SYSDATE,  2);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183756, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE,  7);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183764, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE,  4);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183768, 'COMPLETE',  'HR_NEXT',            NULL,                    NULL,              SYSDATE, SYSDATE, 74);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183776, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE, 77);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183778, 'COMPLETE',  'HR_ADD_UPD_CONTACT', NULL,                    NULL,              SYSDATE, SYSDATE, 72);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183788, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 70);
+ 
+        COMMIT;
+    END;
+ 
+    COMMIT;
+ 
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        RAISE;
+END EmergencyContactNotif;
+ 
+ 
+/* -------------------------------------------------------------------------
+   PROCEDURE : UpdateEmergencyContact
+   ------------------------------------------------------------------------- */
+ 
+PROCEDURE UpdateEmergencyContact (
+    p_emp_num             IN  VARCHAR2 DEFAULT NULL,
+    p_email               IN  VARCHAR2 DEFAULT NULL,
+    p_username            IN  VARCHAR2 DEFAULT NULL,
+    p_contact_person_id   IN  NUMBER,                    -- emergency contact's person_id (REQUIRED)
+    p_first_name          IN  VARCHAR2,
+    p_last_name           IN  VARCHAR2,
+    p_gender              IN  VARCHAR2,
+    p_date_of_birth       IN  DATE,
+    p_relationship        IN  VARCHAR2,
+    p_start_date          IN  DATE,
+    p_civil_id            IN  VARCHAR2 DEFAULT NULL,
+    p_cid_expiry_date     IN  DATE     DEFAULT NULL,
+    p_title               IN  VARCHAR2 DEFAULT NULL,
+    p_primary_flag        IN  VARCHAR2,                  -- NEW: 'Y' / 'N'
+    p_mobile_number       IN  VARCHAR2,
+    p_document_id         IN  NUMBER,
+    x_return_status       OUT VARCHAR2,
+    x_msg_data            OUT VARCHAR2,
+    p_recordset           OUT SYS_REFCURSOR
+)
+IS
+    l_person_id           NUMBER;
+    l_assignment_id       NUMBER;
+    l_business_group_id   NUMBER;
+    l_org_id              NUMBER;
+    l_transaction_id      NUMBER;
+    l_item_key            VARCHAR2(200);
+    l_step_id             NUMBER;
+    l_activity_id         NUMBER := 183768;
+    l_notification_id     NUMBER;
+    l_username            VARCHAR2(100);
+    l_user_id             NUMBER;
+    l_resp_id             NUMBER;
+    l_resp_appl_id        NUMBER;
+    l_display_name        VARCHAR2(240);
+    l_localization_code   VARCHAR2(10);
+    l_forward_to_role     VARCHAR2(320) := 'PQH_ROLE:19013';
+    l_primary_flag_norm   VARCHAR2(1);
+ 
+    -- ----------------------------------------------------------------
+    -- Nested: insert a transaction value row
+    -- ----------------------------------------------------------------
+    PROCEDURE insert_value (
+        p_name     IN VARCHAR2,
+        p_datatype IN VARCHAR2,
+        p_varchar2 IN VARCHAR2 DEFAULT NULL,
+        p_number   IN NUMBER   DEFAULT NULL,
+        p_date     IN DATE     DEFAULT NULL
+    ) IS
+    BEGIN
+        INSERT INTO hr_api_transaction_values (
+            transaction_value_id,
+            transaction_step_id,
+            datatype,
+            name,
+            varchar2_value,
+            number_value,
+            date_value,
+            original_varchar2_value,
+            original_number_value,
+            original_date_value,
+            created_by,
+            creation_date,
+            last_update_date,
+            last_updated_by,
+            last_update_login
+        )
+        VALUES (
+            hr_api_transaction_values_s.NEXTVAL,
+            l_step_id,
+            p_datatype,
+            p_name,
+            p_varchar2,
+            p_number,
+            p_date,
+            p_varchar2,
+            p_number,
+            p_date,
+            l_user_id,
+            SYSDATE,
+            SYSDATE,
+            l_user_id,
+            fnd_global.login_id
+        );
+    END insert_value;
+ 
+    -- ----------------------------------------------------------------
+    -- Nested: set a VARCHAR2 workflow item attribute
+    -- ----------------------------------------------------------------
+    PROCEDURE set_attr (
+        p_attr_name  IN VARCHAR2,
+        p_attr_value IN VARCHAR2
+    ) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT(
+            itemtype => 'HRSSA',
+            itemkey  => l_item_key,
+            aname    => p_attr_name,
+            avalue   => p_attr_value
+        );
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr;
+ 
+    -- ----------------------------------------------------------------
+    -- Nested: set a NUMBER workflow item attribute
+    -- ----------------------------------------------------------------
+    PROCEDURE set_attr_num (
+        p_attr_name  IN VARCHAR2,
+        p_attr_value IN NUMBER
+    ) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRNUMBER(
+            itemtype => 'HRSSA',
+            itemkey  => l_item_key,
+            aname    => p_attr_name,
+            avalue   => p_attr_value
+        );
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr_num;
+ 
+BEGIN
+    x_return_status := 'E';
+    x_msg_data      := NULL;
+ 
+    ------------------------------------------------------------
+    -- 0. Normalise primary flag
+    ------------------------------------------------------------
+    l_primary_flag_norm := UPPER(NVL(SUBSTR(TRIM(p_primary_flag), 1, 1), 'N'));
+    IF l_primary_flag_norm NOT IN ('Y', 'N') THEN
+        l_primary_flag_norm := 'N';
+    END IF;
+ 
+    ------------------------------------------------------------
+    -- 1. Resolve Username
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_name
+        INTO   l_username
+        FROM (
+            SELECT fu.user_name, 1 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NOT NULL
+            AND    fu.user_name = p_username
+ 
+            UNION ALL
+ 
+            SELECT fu.user_name, 2 AS priority
+            FROM   fnd_user fu
+                   JOIN per_all_people_f papf
+                     ON fu.employee_id = papf.person_id
+            WHERE  p_username IS NULL
+            AND    p_emp_num  IS NOT NULL
+            AND    papf.employee_number = p_emp_num
+            AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+ 
+            UNION ALL
+ 
+            SELECT fu.user_name, 3 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NULL
+            AND    p_emp_num  IS NULL
+            AND    p_email    IS NOT NULL
+            AND    UPPER(fu.email_address) = UPPER(p_email)
+        )
+        ORDER BY priority
+        FETCH FIRST 1 ROW ONLY;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN l_username := 'SYSADMIN';
+    END;
+ 
+    IF l_username IS NULL THEN
+        l_username := 'SYSADMIN';
+    END IF;
+ 
+    ------------------------------------------------------------
+    -- 2. Employee Details
+    ------------------------------------------------------------
+    BEGIN
+        SELECT papf.person_id,
+               papf.business_group_id,
+               paaf.assignment_id,
+               paaf.organization_id
+        INTO   l_person_id, l_business_group_id,
+               l_assignment_id, l_org_id
+        FROM   per_all_people_f      papf,
+               per_all_assignments_f paaf
+        WHERE  papf.person_id       = paaf.person_id
+        AND    papf.employee_number = p_emp_num
+        AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+        AND    SYSDATE BETWEEN paaf.effective_start_date AND paaf.effective_end_date
+        AND    paaf.primary_flag    = 'Y'
+        AND    paaf.assignment_type = 'E';
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'Employee not found for emp_num: ' || p_emp_num;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 3. Display Name
+    ------------------------------------------------------------
+    BEGIN
+        SELECT full_name
+        INTO   l_display_name
+        FROM   per_all_people_f
+        WHERE  person_id = l_person_id
+        AND    SYSDATE BETWEEN effective_start_date AND effective_end_date;
+    EXCEPTION WHEN OTHERS THEN l_display_name := l_username;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 4. Localization Code
+    ------------------------------------------------------------
+    BEGIN
+        SELECT NVL(legislation_code, 'US')
+        INTO   l_localization_code
+        FROM   per_business_groups
+        WHERE  business_group_id = l_business_group_id;
+    EXCEPTION WHEN OTHERS THEN l_localization_code := 'US';
+    END;
+ 
+    ------------------------------------------------------------
+    -- 5. FND User ID
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_id
+        INTO   l_user_id
+        FROM   fnd_user
+        WHERE  user_name = l_username
+        AND    ROWNUM    = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'FND User not found: ' || l_username;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 6. HRMS Responsibility
+    ------------------------------------------------------------
+    BEGIN
+        SELECT fr.responsibility_id,
+               fr.application_id
+        INTO   l_resp_id, l_resp_appl_id
+        FROM   fnd_user_resp_groups_direct furg,
+               fnd_responsibility          fr
+        WHERE  furg.user_id                       = l_user_id
+        AND    furg.responsibility_id             = fr.responsibility_id
+        AND    furg.responsibility_application_id = fr.application_id
+        AND    fr.application_id                  = 800
+        AND    SYSDATE BETWEEN NVL(furg.start_date, SYSDATE - 1)
+                           AND NVL(furg.end_date,   SYSDATE + 1)
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            BEGIN
+                SELECT responsibility_id, application_id
+                INTO   l_resp_id, l_resp_appl_id
+                FROM   fnd_responsibility
+                WHERE  application_id = 800
+                AND    ROWNUM         = 1;
+            EXCEPTION
+                WHEN OTHERS THEN
+                    l_resp_id      := 20003;
+                    l_resp_appl_id := 800;
+            END;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 7. Initialize FND + Org Context
+    ------------------------------------------------------------
+    fnd_global.apps_initialize(
+        user_id      => l_user_id,
+        resp_id      => l_resp_id,
+        resp_appl_id => l_resp_appl_id
+    );
+ 
+    BEGIN
+        DBMS_APPLICATION_INFO.set_client_info(l_org_id);
+        MO_GLOBAL.set_policy_context('S', l_org_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 8. Item Key
+    ------------------------------------------------------------
+    SELECT HR_WORKFLOW_ITEM_KEY_S.NEXTVAL
+    INTO   l_item_key
+    FROM   DUAL;
+ 
+    ------------------------------------------------------------
+    -- 9. Transaction header
+    ------------------------------------------------------------
+    SELECT hr_api_transactions_s.NEXTVAL
+    INTO   l_transaction_id
+    FROM   dual;
+ 
+    INSERT INTO hr_api_transactions (
+        transaction_id,
+        item_key,
+        TRANSACTION_PRIVILEGE,
+        process_name,
+        status,
+        creator_person_id,
+        creation_date,
+        item_type,
+        SECTION_DISPLAY_NAME,
+        FUNCTION_ID,
+        TRANSACTION_REF_TABLE,
+        TRANSACTION_REF_ID,
+        TRANSACTION_TYPE,
+        ASSIGNMENT_ID,
+        API_ADDTNL_INFO,
+        SELECTED_PERSON_ID,
+        TRANSACTION_EFFECTIVE_DATE
+    )
+    VALUES (
+        l_transaction_id,
+        l_item_key,
+        'PRIVATE',
+        'HR_PERSONAL_INFO_JSP_PRC',
+        'Y',
+        l_person_id,
+        SYSDATE,
+        'HRSSA',
+        'Emergency Contacts',                       -- changed
+        1003065,
+        'HR_API_TRANSACTIONS',
+        l_transaction_id,
+        'UPDATE',
+        l_assignment_id,
+        'EMRG_UPD_CONT',                            -- changed
+        l_person_id,
+        SYSDATE
+    );
+ 
+    ------------------------------------------------------------
+    -- 10. Transaction Step
+    ------------------------------------------------------------
+    INSERT INTO hr_api_transaction_steps (
+        transaction_step_id,
+        transaction_id,
+        api_name,
+        processing_order,
+        item_type,
+        item_key,
+        activity_id,
+        creator_person_id,
+        OBJECT_VERSION_NUMBER
+    )
+    VALUES (
+        hr_api_transaction_steps_s.NEXTVAL,
+        l_transaction_id,
+        'HR_PROCESS_CONTACT_SS.PROCESS_UPDATE_CONTACT_API',
+        3,
+        'HRSSA',
+        l_item_key,
+        l_activity_id,
+        l_person_id,
+        '1'
+    )
+    RETURNING transaction_step_id INTO l_step_id;
+ 
+    ------------------------------------------------------------
+    -- 11. Transaction Values
+    ------------------------------------------------------------
+ 
+    -- Action
+    insert_value('P_ACTION', 'VARCHAR2', 'UPDATE', NULL, NULL);
+ 
+    -- Flags
+    insert_value('P_BONDHOLDER_FLAG',             'VARCHAR2', 'N', NULL, NULL);
+    insert_value('P_CREATE_MIRROR_FLAG',          'VARCHAR2', 'Y', NULL, NULL);
+    insert_value('P_RLTD_PER_RSDS_W_DSGNTR_FLAG', 'VARCHAR2', 'Y', NULL, NULL);
+ 
+    -- Date
+    insert_value('P_DATE_START', 'DATE', NULL, NULL, p_start_date);
+ 
+    -- Mirror
+    insert_value('P_MIRROR_CONT_ATTRIBUTE1', 'VARCHAR2', '2028/04/06 00:00:00', NULL, NULL);
+    insert_value('P_MIRROR_TYPE',            'VARCHAR2', 'P',                   NULL, NULL);
+ 
+    -- Review
+    insert_value('P_REVIEW_ACTID', 'NUMBER', NULL, 183768, NULL);
+ 
+    -- Core identifiers
+    insert_value('P_PERSON_ID',         'NUMBER',   NULL, l_person_id,         NULL);
+    insert_value('P_BUSINESS_GROUP_ID', 'NUMBER',   NULL, l_business_group_id, NULL);
+    insert_value('P_ASSIGNMENT_ID',     'NUMBER',   NULL, l_assignment_id,     NULL);
+    insert_value('P_ITEM_KEY',          'VARCHAR2', l_item_key, NULL,           NULL);
+    insert_value('P_ITEM_TYPE',         'VARCHAR2', 'HRSSA',    NULL,           NULL);
+ 
+    -- Emergency contact operation labels
+    insert_value('P_CONTACT_OPERATION',    'VARCHAR2', 'EMRG_UPD_CONT',  NULL, NULL);
+    insert_value('P_PROCESS_SECTION_NAME', 'VARCHAR2', 'UPDATE_CONTACT', NULL, NULL);
+    insert_value('P_REVIEW_PROC_CALL',     'VARCHAR2', 'HrContacts',     NULL, NULL);
+ 
+    -- Target record to update
+    insert_value('P_CONTACT_PERSON_ID', 'NUMBER', NULL, p_contact_person_id, NULL);
+ 
+    -- Person details
+    insert_value('P_FIRST_NAME',           'VARCHAR2', p_first_name,   NULL, NULL);
+    insert_value('P_LAST_NAME',            'VARCHAR2', p_last_name,    NULL, NULL);
+    insert_value('P_CONTACT_TYPE',         'VARCHAR2', p_relationship, NULL, NULL);
+    insert_value('P_SEX',                  'VARCHAR2', p_gender,       NULL, NULL);
+    insert_value('P_TITLE',                'VARCHAR2', p_title,        NULL, NULL);
+    insert_value('P_THIRD_PARTY_PAY_FLAG', 'VARCHAR2', 'N',            NULL, NULL);
+    insert_value('P_MOBILE_NUMBER',           'VARCHAR2', p_mobile_number,   NULL, NULL);
+ 
+    -- Dates
+    insert_value('P_DATE_OF_BIRTH', 'DATE', NULL, NULL, p_date_of_birth);
+    insert_value('P_START_DATE',    'DATE', NULL, NULL, p_start_date);
+ 
+    -- Flags (Emergency Contact pattern)
+    insert_value('P_CONTACT_SET',          'VARCHAR2', '1',                 NULL, NULL);
+    insert_value('P_CONT_REC_CHANGED',     'VARCHAR2', 'CHANGED',           NULL, NULL);
+    insert_value('P_PERSONAL_FLAG',        'VARCHAR2', 'Y',                 NULL, NULL);
+    insert_value('P_IS_DPDNT_BNF',         'VARCHAR2', 'No',                NULL, NULL);   -- emergency: No
+    insert_value('P_IS_EMERGENCY_CONTACT', 'VARCHAR2', 'Yes',               NULL, NULL);   -- emergency: Yes
+    insert_value('P_PRIMARY_CONTACT_FLAG', 'VARCHAR2', l_primary_flag_norm, NULL, NULL);   -- NEW: driven by p_primary_flag
+    insert_value('P_BENEFICIARY_FLAG',     'VARCHAR2', 'N',                 NULL, NULL);
+    insert_value('P_DEPENDENT_FLAG',       'VARCHAR2', 'N',                 NULL, NULL);
+    insert_value('P_DOCUMENT_ID',          'VARCHAR2', p_document_id,       NULL, NULL);
+    insert_value('P_WORKFLOW_TYPE',        'VARCHAR2', 'Update Emergency Contact', NULL, NULL);
+ 
+    -- Optional fields
+    IF p_civil_id IS NOT NULL THEN
+        insert_value('P_NATIONAL_IDENTIFIER', 'VARCHAR2', p_civil_id, NULL, NULL);
+    END IF;
+ 
+    IF p_cid_expiry_date IS NOT NULL THEN
+        insert_value('P_CONT_ATTRIBUTE1', 'VARCHAR2',
+                     TO_CHAR(p_cid_expiry_date, 'YYYY/MM/DD HH24:MI:SS'), NULL, NULL);
+    END IF;
+ 
+    -- Audit linkage
+    insert_value('P_LOGIN_PERSON_ID', 'NUMBER', NULL, l_person_id,   NULL);
+    insert_value('P_PERSON_TYPE_ID',  'NUMBER', NULL, 49,            NULL);
+    insert_value('P_ACTIVITY_ID',     'NUMBER', NULL, l_activity_id, NULL);
+    insert_value('P_REVIEW_ACTID',    'NUMBER', NULL, l_activity_id, NULL);
+ 
+    ------------------------------------------------------------
+    -- 12. Create Workflow Process
+    ------------------------------------------------------------
+    WF_ENGINE.CREATEPROCESS('HRSSA', l_item_key, 'HR_PERSONAL_INFO_JSP_PRC');
+ 
+    ------------------------------------------------------------
+    -- 13. Set Workflow Attributes
+    ------------------------------------------------------------
+    set_attr('APPROVAL_CREATOR_DISPLAY_NAME',   'Ahmed Ellotf');
+    set_attr('APPROVAL_CREATOR_USERNAME',       'AHAMDY');
+ 
+    set_attr('APPROVAL_GENERIC_URL',
+        'JSP:/OA_HTML/OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&NtfId=-&#NID-' ||
+        '&retainAM=Y&OAFunc=HR_PERINFO_SS');
+ 
+    set_attr('COMMON_ATTRIBUTE_FOR_MESSAGES',   'OA.jsp');
+    set_attr('IMG_VIEW_ACTION',                 '/OA_HTML/');
+    set_attr('OTA_SKIP_REVIEW_PAGE',            'NO');
+ 
+    set_attr('USER_NAME',                       'AHAMDY');
+    set_attr('CREATOR_PERSON_USERNAME',         'AHAMDY');
+    set_attr('CURRENT_PERSON_USERNAME',         'AHAMDY');
+    set_attr('CREATOR_PERSON_DISPLAY_NAME',     'Ahmed Ellotf');
+    set_attr('CURRENT_PERSON_DISPLAY_NAME',     'Ahmed Ellotf');
+ 
+    set_attr('FORWARD_FROM_USERNAME',           'AHAMDY');
+    set_attr('FORWARD_FROM_DISPLAY_NAME',       'Ahmed Ellotf');
+ 
+    set_attr('FORWARD_TO_USERNAME',             'PQH_ROLE:19013');
+    set_attr('FORWARD_TO_DISPLAY_NAME',         'HRG Roles');
+    set_attr('FORWARD_TO_USER',                 'to HRG Roles');
+ 
+    set_attr('HR_AME_APP_ID_ATTR',              '800');
+    set_attr('HR_AME_TRAN_TYPE_ATTR',           'SSHRMS');
+    set_attr('HR_RUNTIME_APPROVAL_REQ_FLAG',    'YES_DYNAMIC');
+    set_attr('HR_APPROVAL_PRC_VERSION',         'V5');
+    set_attr('HR_APR_NAME_ATTR',                'PQH_ROLE:19013');
+ 
+    set_attr('HR_APPR_LIST_CLEAR_ON_REJECT',    'Y');
+    set_attr('HR_APPR_NTF_ON_REJ_REQD',         'N');
+    set_attr('HR_BLOCK_ATTR',                   'Y');
+ 
+    set_attr('ON_SUBMIT_NTF_MSG_ATTR',          'HR_EMBED_NTF_ONSUBMIT_FWD_MSG1');
+    set_attr('ON_APPROVAL_NTF_MSG_ATTR',        'HR_NOTIFY_ONAPPR_FWD_MSG1');
+    set_attr('FYI_NTF_DETAILS',                 'Y');
+    set_attr('HR_REVIEW_TEMPLATE_RN_ATTR',      'HR_REVIEWRN_NTF');
+ 
+    set_attr('PROCESS_NAME',                    'HR_PERSONAL_INFO_JSP_PRC');
+    set_attr('PROCESS_DISPLAY_NAME',
+        'Personal Information - Emergency Contacts');               -- changed
+    set_attr('PROCESS_ORDER_STRING',
+        '%183177%1%183172%2%183768%3%183776%4%183764%5%');
+    set_attr_num('HR_FIRST_ACTIVITY_ID',        183177);
+    set_attr('HR_TRANS_PROCESS_DISPLAY_NAME',
+        'plsql:hr_workflow_ss.getProcessDisplayName/&#NID');
+    set_attr('PRC_MULTIPLE_FOR_APPROVALS',      'IGNORE');
+    set_attr('PERFORMER',                       'SYSADMIN');
+    set_attr('ENROLL_IN_CLASS_APPROVAL_MODE',   'SELF_BOOKING');
+ 
+    set_attr('HR_OAF_NAVIGATION_ATTR',          'Y');
+    set_attr('HR_OAF_EDIT_URL_ATTR',            'PQH_SS_EFFDATE');
+    set_attr('HR_OAF_RFC_URL_ATTR',
+        'JSP:/OA_HTML/OA.jsp?page=/oracle/apps/pqh/selfservice' ||
+        '/workflow/webui/ReturnForCorrPG&retainAM=Y&NtfId=-&#NID-');
+    set_attr('HR_GENERIC_URL_REDIRECT',
+        'OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&OAFunc=HR_PERINFO_SS');
+    set_attr('HR_PERZ_FUNCTION_NAME_ATTR',      'HR_PERINFO_SS');
+    set_attr('HR_QUICK_FUNCTION',               'No');
+    set_attr('HR_VIEW_PENDING',                 'N');
+    set_attr('HR_EDA_MODE',                     'N');
+ 
+    set_attr('HR_PERZ_LOCALIZATION_CODE_ATTR',  'KW');
+    set_attr('HR_PERZ_ORGANIZATION_ID_ATTR',    '21');
+ 
+    set_attr('HR_SECTION_DISPLAY_NAME',         'Emergency Contacts');   -- changed
+    set_attr('HR_REVIEW_HEADER_STYLE',          'PER_HEADER');
+    set_attr('HR_PERINFO_PROCESS_SECTION',      'CONTACTS');
+    set_attr('HR_PERINFO_ACTION_TYPE',          'ADD_OR_UPDATE');
+    set_attr('HR_SELECTED_PERSON_TYPE_ATTR',    'E');
+ 
+    set_attr('TRANSACTION_PRIVILEGE',           'PRIVATE');
+    set_attr('HR_RESTRICT_EDIT_ATTR',           'N');
+    set_attr('HR_RESTRICT_RFC_ATTR',            'N');
+    set_attr('HR_CUSTOM_RETURN_FOR_CORR',       'N');
+    set_attr('HR_TERM_SUP_FLAG',                'N');
+ 
+    set_attr('SAVE_ATTACHMENT',                 'Y');
+    set_attr('SAVE_FOR_LATER',                  'N');
+    set_attr('HR_SALARY_BASIS_CHANGE_TOKEN',    'Salary Basis Change');
+    set_attr('HR_CCMGR_COST_CENTER_LIST',
+        'plsqlclob:hr_ccmgr_ss.get_noaccess_list/&CURRENT_PERSON_ID');
+    set_attr('HR_DEPT_EMAIL',                   'TEC2579KQ');
+ 
+    set_attr('TRAN_SUBMIT',                     'Y');
+ 
+    set_attr('P_CALLED_FROM',                   'HR_PERINFO_SS');
+    set_attr('P_EFFECTIVE_DATE',                TO_CHAR(SYSDATE, 'YYYY-MM-DD'));
+    set_attr('P_ASSIGNMENT_ID',                 TO_CHAR(l_assignment_id));
+ 
+    set_attr('HR_NTF_ATTACHMENTS_ATTR',
+        'FND:entity=PQH_SS_ATTACHMENT&pk1name=TransactionId&pk1value='
+        || TO_CHAR(l_transaction_id));
+ 
+    set_attr('HR_ADDITIONAL_JSP_PARAMS_ATTR',
+        '&pPersonId=' || TO_CHAR(l_person_id) ||
+        '&pProcessName=HR_PERSONAL_INFO_JSP_PRC' ||
+        '&pItemType=HRSSA&pCalledFrom=HR_PERINFO_SS&pEffectiveDate=');
+ 
+    -- Block A: Core Transaction Linkage
+    set_attr_num('TRANSACTION_ID',        l_transaction_id);
+    set_attr_num('CURRENT_PERSON_ID',     l_person_id);
+    set_attr_num('CURRENT_ASSIGNMENT_ID', l_assignment_id);
+ 
+    -- Block B: HR_APR_* Approval Routing
+    set_attr('HR_APR_ORIG_SYSTEM_ATTR',   'PQH_ROLE');
+    set_attr('HR_APR_ITEM_CLASS_ATTR',    'header');
+    set_attr_num('HR_APR_ITEM_ID_ATTR',   l_transaction_id);
+    set_attr('HR_APR_AUTHORITY_ATTR',     'Y');
+    set_attr('HR_APR_CATEGORY_ATTR',      'A');
+    set_attr('HR_APR_DISPLAY_NAME_ATTR',  'HRG Roles');
+    set_attr('HR_APR_SOURCE_ATTR',        '11032');
+    set_attr('HR_APR_API_INSERTION_ATTR', 'N');
+ 
+    -- Block C: FORWARD_TO Origin System
+    set_attr('FORWARD_TO_ORIG_SYS_ATTR',    'PQH_ROLE');
+    set_attr('FORWARD_TO_ITEM_CLASS_ATTR',  'header');
+    set_attr_num('FORWARD_TO_ITEM_ID_ATTR', l_transaction_id);
+    set_attr('FORWARD_FROM_ORIG_SYS_ATTR',  'PER');
+ 
+    -- Block D: Process Behaviour
+    set_attr('HR_NEW_TRANSACTION',
+             'TIMEOUT ^ APPROVETWICE ^ HR_TRANS_MONITOR');
+    set_attr('HR_PARALLEL_ATTR',         'SERIAL');
+    set_attr_num('HR_AME_APP_ID_ATTR',   800);
+ 
+    -- Block E: Mail Query placeholder
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT(
+            itemtype => 'HRSSA',
+            itemkey  => l_item_key,
+            aname    => '.MAIL_QUERY',
+            avalue   => NULL
+        );
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    COMMIT;
+ 
+    ------------------------------------------------------------
+    -- 14. Start Workflow
+    ------------------------------------------------------------
+    WF_ENGINE.STARTPROCESS('HRSSA', l_item_key);
+ 
+    ------------------------------------------------------------
+    -- 15. Notifications
+    ------------------------------------------------------------
+    BEGIN
+        EmergencyContactNotif(
+            p_item_key        => l_item_key,
+            p_username        => l_username,
+            p_display_name    => l_username,
+            p_forward_to_role => l_forward_to_role,
+            p_transaction_id  => l_transaction_id,
+            x_first_notif_id  => l_notification_id
+        );
+    END;
+ 
+    ------------------------------------------------------------
+    -- 16. Return
+    ------------------------------------------------------------
+    OPEN p_recordset FOR
+        SELECT l_transaction_id  AS transaction_id,
+               l_item_key        AS item_key,
+               l_notification_id AS notification_id,
+               'SUCCESS'         AS status,
+               'Emergency contact update request submitted successfully' AS message
+        FROM DUAL;
+ 
+    x_return_status := 'S';
+    x_msg_data      := 'SUCCESS';
+ 
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        x_msg_data      := SQLERRM;
+        x_return_status := 'E';
+        OPEN p_recordset FOR
+            SELECT NULL        AS transaction_id,
+                   NULL        AS item_key,
+                   NULL        AS notification_id,
+                   'ERROR'     AS status,
+                   x_msg_data  AS message
+            FROM DUAL;
+END UpdateEmergencyContact;
+
+
+ /* -------------------------------------------------------------------------
+   PRIVATE PROCEDURE : MyDocumentNotif
+   Mirror of DependentNotif - PROCESS_DISPLAY_NAME label set for Documents.
+   ------------------------------------------------------------------------- */
+
+PROCEDURE MyDocumentNotif (
+    p_item_key           IN  VARCHAR2,
+    p_username           IN  VARCHAR2,
+    p_display_name       IN  VARCHAR2,
+    p_forward_to_role    IN  VARCHAR2,
+    p_transaction_id     IN  NUMBER,
+    x_first_notif_id     OUT NUMBER
+)
+IS
+    l_nid                   NUMBER;
+    l_act_id_fwd            NUMBER := 176980;
+    l_act_id_appr           NUMBER := 176954;
+    l_context_fwd           VARCHAR2(200);
+    l_context_appr          VARCHAR2(200);
+    l_group_nid             NUMBER;
+    l_first_approver_nid    NUMBER;
+    l_notification_id       NUMBER;
+    l_username              VARCHAR2(100);
+    l_forward_to_role_local VARCHAR2(320);
+BEGIN
+    l_username              := p_username;
+    l_forward_to_role_local := p_forward_to_role;
+
+    l_context_fwd  := 'HRSSA:' || p_item_key || ':' || l_act_id_fwd;
+    l_context_appr := 'HRSSA:' || p_item_key || ':' || l_act_id_appr;
+
+    --------------------------------------------------------
+    -- 1. Submitter FYI Notification
+    --------------------------------------------------------
+    l_nid := WF_NOTIFICATION.SEND(
+                 role     => p_username,
+                 msg_type => 'HRSSA',
+                 msg_name => 'HR_EMBD_NTFY_APPROVAL_FWD_MSG'
+             );
+
+    BEGIN
+        WF_NOTIFICATION.SETATTRTEXT(l_nid, 'PROCESS_DISPLAY_NAME',
+            'Personal Information - Document Information');
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    BEGIN
+        WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FORWARD_TO_DISPLAY_NAME', 'HRG Roles');
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    BEGIN
+        WF_NOTIFICATION.SETATTRNUMBER(l_nid, 'TRANSACTION_ID', p_transaction_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    UPDATE wf_notifications
+    SET    callback           = 'WF_ENGINE.CB',
+           context            = l_context_fwd,
+           original_recipient = p_username,
+           from_user          = 'SYSADMIN',
+           to_user            = p_display_name,
+           from_role          = 'SYSADMIN',
+           item_key           = p_item_key,
+           due_date           = SYSDATE + 365,
+           end_date           = NULL,
+           status             = 'OPEN'
+    WHERE  notification_id = l_nid;
+
+    l_notification_id := l_nid;
+    x_first_notif_id  := l_nid;
+
+    --------------------------------------------------------
+    -- 2. Approver Notifications
+    --------------------------------------------------------
+    l_first_approver_nid := NULL;
+    l_group_nid          := NULL;
+
+    FOR r IN (
+        SELECT wu.name, wu.display_name
+        FROM   wf_user_roles ur,
+               wf_users wu
+        WHERE  ur.role_name = p_forward_to_role
+        AND    ur.partition_id NOT IN (9,8,7,6,4)
+        AND    wu.name = ur.user_name
+        AND    wu.status = 'ACTIVE'
+        ORDER BY wu.display_name
+    )
+    LOOP
+        l_nid := WF_NOTIFICATION.SEND(
+                     role     => r.name,
+                     msg_type => 'HRSSA',
+                     msg_name => 'HR_EMBED_RN_NTF_APPR_MSG'
+                 );
+
+        IF l_first_approver_nid IS NULL THEN
+            l_first_approver_nid := l_nid;
+            l_group_nid          := l_nid;
+        END IF;
+
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'CREATOR_PERSON_DISPLAY_NAME', p_display_name);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+
+        BEGIN
+            WF_NOTIFICATION.SETATTRNUMBER(l_nid, 'TRANSACTION_ID', p_transaction_id);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FORWARD_TO_USERNAME', p_forward_to_role);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FROM_ROLE', p_username);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+
+        UPDATE wf_notifications
+        SET    group_id           = l_group_nid,
+               callback           = 'WF_ENGINE.CB',
+               context            = l_context_appr,
+               original_recipient = r.name,
+               from_user          = p_display_name,
+               to_user            = r.display_name,
+               from_role          = p_username,
+               item_key           = p_item_key,
+               due_date           = SYSDATE + 365,
+               end_date           = NULL,
+               status             = 'OPEN'
+        WHERE  notification_id = l_nid;
+
+    END LOOP;
+
+    --------------------------------------------------------
+    -- 3. Activity Status population
+    --------------------------------------------------------
+    BEGIN
+        DELETE FROM wf_item_activity_statuses WHERE item_key = p_item_key;
+
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 43533,  'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 56);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176916, 'COMPLETE',  'EQ',                 NULL,                    NULL,              SYSDATE, SYSDATE, 23);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176954, 'NOTIFIED',  NULL,                 l_forward_to_role_local, l_group_nid,       SYSDATE, SYSDATE, 29);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176968, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 27);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176971, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 21);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176980, 'COMPLETE',  NULL,                 l_username,              l_notification_id, SYSDATE, SYSDATE, 25);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180783, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 20);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180787, 'COMPLETE',  'APPROVAL',           NULL,                    NULL,              SYSDATE, SYSDATE, 18);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180791, 'COMPLETE',  'N',                  NULL,                    NULL,              SYSDATE, SYSDATE, 16);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180796, 'COMPLETE',  'Y',                  NULL,                    NULL,              SYSDATE, SYSDATE, 14);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180798, 'COMPLETE',  'F',                  NULL,                    NULL,              SYSDATE, SYSDATE, 12);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180800, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 10);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183170, 'COMPLETE',  'RESUBMIT',           NULL,                    NULL,              SYSDATE, SYSDATE, 59);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183172, 'COMPLETE',  'HR_NEXT',            NULL,                    NULL,              SYSDATE, SYSDATE, 66);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183176, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE,  9);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183177, 'COMPLETE',  'HR_ADD_CONTACTS',    NULL,                    NULL,              SYSDATE, SYSDATE, 63);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183180, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 69);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183184, 'COMPLETE',  'SUCCESS',            NULL,                    NULL,              SYSDATE, SYSDATE, 61);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183188, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 57);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183740, 'NOTIFIED',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 32);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183748, 'COMPLETE',  'Y',                  NULL,                    NULL,              SYSDATE, SYSDATE,  2);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183756, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE,  7);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183764, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE,  4);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183768, 'COMPLETE',  'HR_NEXT',            NULL,                    NULL,              SYSDATE, SYSDATE, 74);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183776, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE, 77);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183778, 'COMPLETE',  'HR_ADD_UPD_CONTACT', NULL,                    NULL,              SYSDATE, SYSDATE, 72);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183788, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 70);
+
+        COMMIT;
+    END;
+
+    COMMIT;
+
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        RAISE;
+END MyDocumentNotif;
+
+
+/* -------------------------------------------------------------------------
+   PROCEDURE : AddDocumentRecord
+   ------------------------------------------------------------------------- */
+
+PROCEDURE AddDocumentRecord (
+    p_emp_num            IN  VARCHAR2 DEFAULT NULL,
+    p_email              IN  VARCHAR2 DEFAULT NULL,
+    p_username           IN  VARCHAR2 DEFAULT NULL,
+    x_return_status      OUT VARCHAR2,
+    x_msg_data           OUT VARCHAR2,
+    p_recordset          OUT SYS_REFCURSOR,
+    p_country            IN  VARCHAR2 DEFAULT NULL,
+    p_document_type_id   IN  NUMBER,
+    p_valid_from         IN  DATE,
+    p_valid_to           IN  DATE     DEFAULT NULL,
+    p_document_number    IN  VARCHAR2,
+    p_issued_by          IN  VARCHAR2 DEFAULT NULL,
+    p_issued_date        IN  DATE     DEFAULT NULL,
+    p_issued_at          IN  VARCHAR2 DEFAULT NULL,
+    p_issuing_authority  IN  VARCHAR2 DEFAULT NULL,
+    p_document_id        IN  VARCHAR2
+)
+IS
+    l_person_id         NUMBER;
+    l_assignment_id     NUMBER;
+    l_business_group_id NUMBER;
+    l_org_id            NUMBER;
+    l_transaction_id    NUMBER;
+    l_item_key          VARCHAR2(200);
+    l_step_id           NUMBER;
+    l_activity_id       NUMBER := 183768;
+    l_notification_id   NUMBER;
+    l_username          VARCHAR2(100);
+    l_user_id           NUMBER;
+    l_resp_id           NUMBER;
+    l_resp_appl_id      NUMBER;
+    l_display_name      VARCHAR2(240);
+    l_localization_code VARCHAR2(10);
+    l_forward_to_role   VARCHAR2(320) := 'PQH_ROLE:19013';
+
+    l_doc_type          VARCHAR2(240);
+    l_cat_code          VARCHAR2(150);
+    l_cat_name          VARCHAR2(240);
+    l_sub_cat_code      VARCHAR2(150);
+    l_sub_cat_name      VARCHAR2(240);
+    l_doc_legislation   VARCHAR2(30);
+    l_country           VARCHAR2(30);
+
+    PROCEDURE insert_value (
+        p_name     IN VARCHAR2,
+        p_datatype IN VARCHAR2,
+        p_varchar2 IN VARCHAR2 DEFAULT NULL,
+        p_number   IN NUMBER   DEFAULT NULL,
+        p_date     IN DATE     DEFAULT NULL
+    ) IS
+    BEGIN
+        INSERT INTO hr_api_transaction_values (
+            transaction_value_id, transaction_step_id, datatype, name,
+            varchar2_value, number_value, date_value,
+            original_varchar2_value, original_number_value, original_date_value,
+            created_by, creation_date, last_update_date, last_updated_by, last_update_login
+        )
+        VALUES (
+            hr_api_transaction_values_s.NEXTVAL, l_step_id, p_datatype, p_name,
+            p_varchar2, p_number, p_date,
+            p_varchar2, p_number, p_date,
+            l_user_id, SYSDATE, SYSDATE, l_user_id, fnd_global.login_id
+        );
+    END insert_value;
+
+    PROCEDURE set_attr (p_attr_name IN VARCHAR2, p_attr_value IN VARCHAR2) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr;
+
+    PROCEDURE set_attr_num (p_attr_name IN VARCHAR2, p_attr_value IN NUMBER) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRNUMBER('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr_num;
+
+BEGIN
+    x_return_status := 'E';
+    x_msg_data      := NULL;
+
+    ------------------------------------------------------------
+    -- 0. Mandatory-field validation
+    ------------------------------------------------------------
+    IF p_document_type_id IS NULL THEN
+        x_msg_data := 'Document Type Id is mandatory';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+        RETURN;
+    END IF;
+
+    IF p_document_number IS NULL THEN
+        x_msg_data := 'Document Number is mandatory';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+        RETURN;
+    END IF;
+
+    ------------------------------------------------------------
+    -- 0b. Resolve the document type from HR_DOCUMENT_TYPES_V
+    ------------------------------------------------------------
+    BEGIN
+        SELECT document_type, category_code, category_name,
+               sub_category_code, sub_category_name, legislation_code
+        INTO   l_doc_type, l_cat_code, l_cat_name,
+               l_sub_cat_code, l_sub_cat_name, l_doc_legislation
+        FROM   hr_document_types_v
+        WHERE  document_type_id = p_document_type_id
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'Invalid Document Type Id: ' || p_document_type_id;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    l_country := NVL(p_country, NVL(l_doc_legislation, 'KW'));
+
+    ------------------------------------------------------------
+    -- 1. Resolve Username
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_name
+        INTO   l_username
+        FROM (
+            SELECT fu.user_name, 1 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NOT NULL AND fu.user_name = p_username
+            UNION ALL
+            SELECT fu.user_name, 2 AS priority
+            FROM   fnd_user fu JOIN per_all_people_f papf ON fu.employee_id = papf.person_id
+            WHERE  p_username IS NULL AND p_emp_num IS NOT NULL
+            AND    papf.employee_number = p_emp_num
+            AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+            UNION ALL
+            SELECT fu.user_name, 3 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NULL AND p_emp_num IS NULL AND p_email IS NOT NULL
+            AND    UPPER(fu.email_address) = UPPER(p_email)
+        )
+        ORDER BY priority
+        FETCH FIRST 1 ROW ONLY;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN l_username := 'SYSADMIN';
+    END;
+
+    IF l_username IS NULL THEN l_username := 'SYSADMIN'; END IF;
+
+    ------------------------------------------------------------
+    -- 2. Employee Details
+    ------------------------------------------------------------
+    BEGIN
+        SELECT papf.person_id, papf.business_group_id,
+               paaf.assignment_id, paaf.organization_id
+        INTO   l_person_id, l_business_group_id, l_assignment_id, l_org_id
+        FROM   per_all_people_f papf, per_all_assignments_f paaf
+        WHERE  papf.person_id = paaf.person_id
+        AND    papf.employee_number = p_emp_num
+        AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+        AND    SYSDATE BETWEEN paaf.effective_start_date AND paaf.effective_end_date
+        AND    paaf.primary_flag = 'Y' AND paaf.assignment_type = 'E';
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'Employee not found for emp_num: ' || p_emp_num;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    ------------------------------------------------------------
+    -- 3. Display Name
+    ------------------------------------------------------------
+    BEGIN
+        SELECT full_name INTO l_display_name
+        FROM   per_all_people_f
+        WHERE  person_id = l_person_id
+        AND    SYSDATE BETWEEN effective_start_date AND effective_end_date;
+    EXCEPTION WHEN OTHERS THEN l_display_name := l_username;
+    END;
+
+    ------------------------------------------------------------
+    -- 4. Localization Code
+    ------------------------------------------------------------
+    BEGIN
+        SELECT NVL(legislation_code, 'US') INTO l_localization_code
+        FROM   per_business_groups WHERE business_group_id = l_business_group_id;
+    EXCEPTION WHEN OTHERS THEN l_localization_code := 'US';
+    END;
+
+    ------------------------------------------------------------
+    -- 5. FND User ID
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_id INTO l_user_id
+        FROM   fnd_user WHERE user_name = l_username AND ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'FND User not found: ' || l_username;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    ------------------------------------------------------------
+    -- 6. HRMS Responsibility
+    ------------------------------------------------------------
+    BEGIN
+        SELECT fr.responsibility_id, fr.application_id
+        INTO   l_resp_id, l_resp_appl_id
+        FROM   fnd_user_resp_groups_direct furg, fnd_responsibility fr
+        WHERE  furg.user_id = l_user_id
+        AND    furg.responsibility_id = fr.responsibility_id
+        AND    furg.responsibility_application_id = fr.application_id
+        AND    fr.application_id = 800
+        AND    SYSDATE BETWEEN NVL(furg.start_date, SYSDATE-1) AND NVL(furg.end_date, SYSDATE+1)
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            BEGIN
+                SELECT responsibility_id, application_id
+                INTO   l_resp_id, l_resp_appl_id
+                FROM   fnd_responsibility WHERE application_id = 800 AND ROWNUM = 1;
+            EXCEPTION WHEN OTHERS THEN
+                l_resp_id := 20003; l_resp_appl_id := 800;
+            END;
+    END;
+
+    ------------------------------------------------------------
+    -- 7. Init FND + Org Context
+    ------------------------------------------------------------
+    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    BEGIN
+        DBMS_APPLICATION_INFO.set_client_info(l_org_id);
+        MO_GLOBAL.set_policy_context('S', l_org_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    ------------------------------------------------------------
+    -- 8. Item Key
+    ------------------------------------------------------------
+    SELECT HR_WORKFLOW_ITEM_KEY_S.NEXTVAL INTO l_item_key FROM DUAL;
+
+    ------------------------------------------------------------
+    -- 9. Transaction header
+    ------------------------------------------------------------
+    SELECT hr_api_transactions_s.NEXTVAL INTO l_transaction_id FROM dual;
+
+    INSERT INTO hr_api_transactions (
+        transaction_id, item_key, TRANSACTION_PRIVILEGE, process_name, status,
+        creator_person_id, creation_date, item_type, SECTION_DISPLAY_NAME,
+        FUNCTION_ID, TRANSACTION_REF_TABLE, TRANSACTION_REF_ID, TRANSACTION_TYPE,
+        ASSIGNMENT_ID, API_ADDTNL_INFO, SELECTED_PERSON_ID, TRANSACTION_EFFECTIVE_DATE
+    )
+    VALUES (
+        l_transaction_id, l_item_key, 'PRIVATE', 'HR_PERSONAL_INFO_JSP_PRC', 'Y',
+        l_person_id, SYSDATE, 'HRSSA', 'Document Information',
+        1003065, 'HR_API_TRANSACTIONS', l_transaction_id, 'WF',
+        l_assignment_id, 'DOC_CR_NEW', l_person_id, SYSDATE
+    );
+
+    ------------------------------------------------------------
+    -- 10. Transaction Step
+    ------------------------------------------------------------
+    INSERT INTO hr_api_transaction_steps (
+        transaction_step_id, transaction_id, api_name, processing_order,
+        item_type, item_key, activity_id, creator_person_id, OBJECT_VERSION_NUMBER
+    )
+    VALUES (
+        hr_api_transaction_steps_s.NEXTVAL, l_transaction_id,
+        'HR_PROCESS_DOC_OF_RECORD_SS.PROCESS_DOR', 3,
+        'HRSSA', l_item_key, l_activity_id, l_person_id, '1'
+    )
+    RETURNING transaction_step_id INTO l_step_id;
+
+    ------------------------------------------------------------
+    -- 11. Transaction Values
+    ------------------------------------------------------------
+    insert_value('P_ACTION', 'VARCHAR2', 'INSERT', NULL, NULL);
+
+    insert_value('P_PERSON_ID',         'NUMBER',   NULL, l_person_id,         NULL);
+    insert_value('P_BUSINESS_GROUP_ID', 'NUMBER',   NULL, l_business_group_id, NULL);
+    insert_value('P_ASSIGNMENT_ID',     'NUMBER',   NULL, l_assignment_id,     NULL);
+    insert_value('P_ITEM_KEY',          'VARCHAR2', l_item_key, NULL,          NULL);
+    insert_value('P_ITEM_TYPE',         'VARCHAR2', 'HRSSA',    NULL,          NULL);
+
+    insert_value('P_CONTACT_OPERATION',    'VARCHAR2', 'DOC_CR_NEW',      NULL, NULL);
+    insert_value('P_PROCESS_SECTION_NAME', 'VARCHAR2', 'CREATE_DOCUMENT', NULL, NULL);
+    insert_value('P_REVIEW_PROC_CALL',     'VARCHAR2', 'HrDocuments',     NULL, NULL);
+
+    insert_value('P_COUNTRY',             'VARCHAR2', l_country,           NULL, NULL);
+    insert_value('P_DOCUMENT_TYPE_ID',    'NUMBER',   NULL, p_document_type_id, NULL);
+    insert_value('P_DOCUMENT_TYPE',       'VARCHAR2', l_doc_type,          NULL, NULL);
+    insert_value('P_CATEGORY_CODE',       'VARCHAR2', l_cat_code,          NULL, NULL);
+    insert_value('P_CATEGORY_NAME',       'VARCHAR2', l_cat_name,          NULL, NULL);
+    insert_value('P_SUB_CATEGORY_CODE',   'VARCHAR2', l_sub_cat_code,      NULL, NULL);
+    insert_value('P_SUB_CATEGORY_NAME',   'VARCHAR2', l_sub_cat_name,      NULL, NULL);
+    insert_value('P_VALID_FROM',          'DATE',     NULL, NULL,          p_valid_from);
+    insert_value('P_VALID_TO',            'DATE',     NULL, NULL,          p_valid_to);
+    insert_value('P_DOCUMENT_NUMBER',     'VARCHAR2', p_document_number,   NULL, NULL);
+    insert_value('P_ISSUED_BY',           'VARCHAR2', p_issued_by,         NULL, NULL);
+    insert_value('P_ISSUED_DATE',         'DATE',     NULL, NULL,          p_issued_date);
+    insert_value('P_ISSUED_AT',           'VARCHAR2', p_issued_at,         NULL, NULL);
+    insert_value('P_ISSUING_AUTHORITY',   'VARCHAR2', p_issuing_authority, NULL, NULL);
+    insert_value('P_DOCUMENT_ID',   'VARCHAR2', p_document_id, NULL, NULL);
+
+    insert_value('P_WORKFLOW_TYPE',   'VARCHAR2', 'Add Document', NULL, NULL);
+    insert_value('P_LOGIN_PERSON_ID', 'NUMBER',   NULL, l_person_id,   NULL);
+    insert_value('P_ACTIVITY_ID',     'NUMBER',   NULL, l_activity_id, NULL);
+    insert_value('P_REVIEW_ACTID',    'NUMBER',   NULL, l_activity_id, NULL);
+
+    ------------------------------------------------------------
+    -- 12. Create Workflow Process
+    ------------------------------------------------------------
+    WF_ENGINE.CREATEPROCESS('HRSSA', l_item_key, 'HR_PERSONAL_INFO_JSP_PRC');
+
+    ------------------------------------------------------------
+    -- 13. Workflow Attributes
+    ------------------------------------------------------------
+    set_attr('APPROVAL_CREATOR_DISPLAY_NAME',   l_display_name);
+    set_attr('APPROVAL_CREATOR_USERNAME',       l_username);
+    set_attr('APPROVAL_GENERIC_URL',
+        'JSP:/OA_HTML/OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&NtfId=-&#NID-' ||
+        '&retainAM=Y&OAFunc=HR_PERINFO_SS');
+    set_attr('COMMON_ATTRIBUTE_FOR_MESSAGES',   'OA.jsp');
+    set_attr('IMG_VIEW_ACTION',                 '/OA_HTML/');
+    set_attr('OTA_SKIP_REVIEW_PAGE',            'NO');
+    set_attr('USER_NAME',                       l_username);
+    set_attr('CREATOR_PERSON_USERNAME',         l_username);
+    set_attr('CURRENT_PERSON_USERNAME',         l_username);
+    set_attr('CREATOR_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('CURRENT_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('FORWARD_FROM_USERNAME',           l_username);
+    set_attr('FORWARD_FROM_DISPLAY_NAME',       l_display_name);
+    set_attr('FORWARD_TO_USERNAME',             'PQH_ROLE:19013');
+    set_attr('FORWARD_TO_DISPLAY_NAME',         'HRG Roles');
+    set_attr('FORWARD_TO_USER',                 'to HRG Roles');
+    set_attr('HR_AME_APP_ID_ATTR',              '800');
+    set_attr('HR_AME_TRAN_TYPE_ATTR',           'SSHRMS');
+    set_attr('HR_RUNTIME_APPROVAL_REQ_FLAG',    'YES_DYNAMIC');
+    set_attr('HR_APPROVAL_PRC_VERSION',         'V5');
+    set_attr('HR_APR_NAME_ATTR',                'PQH_ROLE:19013');
+    set_attr('HR_APPR_LIST_CLEAR_ON_REJECT',    'Y');
+    set_attr('HR_APPR_NTF_ON_REJ_REQD',         'N');
+    set_attr('HR_BLOCK_ATTR',                   'Y');
+    set_attr('ON_SUBMIT_NTF_MSG_ATTR',          'HR_EMBED_NTF_ONSUBMIT_FWD_MSG1');
+    set_attr('ON_APPROVAL_NTF_MSG_ATTR',        'HR_NOTIFY_ONAPPR_FWD_MSG1');
+    set_attr('FYI_NTF_DETAILS',                 'Y');
+    set_attr('HR_REVIEW_TEMPLATE_RN_ATTR',      'HR_REVIEWRN_NTF');
+    set_attr('PROCESS_NAME',                    'HR_PERSONAL_INFO_JSP_PRC');
+    set_attr('PROCESS_DISPLAY_NAME',            'Personal Information - Document Information');
+    set_attr('PROCESS_ORDER_STRING',
+        '%183177%1%183172%2%183768%3%183776%4%183764%5%');
+    set_attr_num('HR_FIRST_ACTIVITY_ID',        183177);
+    set_attr('HR_TRANS_PROCESS_DISPLAY_NAME',
+        'plsql:hr_workflow_ss.getProcessDisplayName/&#NID');
+    set_attr('PRC_MULTIPLE_FOR_APPROVALS',      'IGNORE');
+    set_attr('PERFORMER',                       'SYSADMIN');
+    set_attr('ENROLL_IN_CLASS_APPROVAL_MODE',   'SELF_BOOKING');
+    set_attr('HR_OAF_NAVIGATION_ATTR',          'Y');
+    set_attr('HR_OAF_EDIT_URL_ATTR',            'PQH_SS_EFFDATE');
+    set_attr('HR_OAF_RFC_URL_ATTR',
+        'JSP:/OA_HTML/OA.jsp?page=/oracle/apps/pqh/selfservice' ||
+        '/workflow/webui/ReturnForCorrPG&retainAM=Y&NtfId=-&#NID-');
+    set_attr('HR_GENERIC_URL_REDIRECT',
+        'OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&OAFunc=HR_PERINFO_SS');
+    set_attr('HR_PERZ_FUNCTION_NAME_ATTR',      'HR_PERINFO_SS');
+    set_attr('HR_QUICK_FUNCTION',               'No');
+    set_attr('HR_VIEW_PENDING',                 'N');
+    set_attr('HR_EDA_MODE',                     'N');
+    set_attr('HR_PERZ_LOCALIZATION_CODE_ATTR',  'KW');
+    set_attr('HR_PERZ_ORGANIZATION_ID_ATTR',    '21');
+    set_attr('HR_SECTION_DISPLAY_NAME',         'Document Information');
+    set_attr('HR_REVIEW_HEADER_STYLE',          'PER_HEADER');
+    set_attr('HR_PERINFO_PROCESS_SECTION',      'CONTACTS');
+    set_attr('HR_PERINFO_ACTION_TYPE',          'ADD_OR_UPDATE');
+    set_attr('HR_SELECTED_PERSON_TYPE_ATTR',    'E');
+    set_attr('TRANSACTION_PRIVILEGE',           'PRIVATE');
+    set_attr('HR_RESTRICT_EDIT_ATTR',           'N');
+    set_attr('HR_RESTRICT_RFC_ATTR',            'N');
+    set_attr('HR_CUSTOM_RETURN_FOR_CORR',       'N');
+    set_attr('HR_TERM_SUP_FLAG',                'N');
+    set_attr('SAVE_ATTACHMENT',                 'Y');
+    set_attr('SAVE_FOR_LATER',                  'N');
+    set_attr('HR_SALARY_BASIS_CHANGE_TOKEN',    'Salary Basis Change');
+    set_attr('HR_CCMGR_COST_CENTER_LIST',
+        'plsqlclob:hr_ccmgr_ss.get_noaccess_list/&CURRENT_PERSON_ID');
+    set_attr('HR_DEPT_EMAIL',                   'TEC2579KQ');
+    set_attr('TRAN_SUBMIT',                     'Y');
+    set_attr('P_CALLED_FROM',                   'HR_PERINFO_SS');
+    set_attr('P_EFFECTIVE_DATE',                TO_CHAR(SYSDATE, 'YYYY-MM-DD'));
+    set_attr('P_ASSIGNMENT_ID',                 TO_CHAR(l_assignment_id));
+    set_attr('HR_NTF_ATTACHMENTS_ATTR',
+        'FND:entity=PQH_SS_ATTACHMENT&pk1name=TransactionId&pk1value='
+        || TO_CHAR(l_transaction_id));
+    set_attr('HR_ADDITIONAL_JSP_PARAMS_ATTR',
+        '&pPersonId=' || TO_CHAR(l_person_id) ||
+        '&pProcessName=HR_PERSONAL_INFO_JSP_PRC' ||
+        '&pItemType=HRSSA&pCalledFrom=HR_PERINFO_SS&pEffectiveDate=');
+
+    set_attr_num('TRANSACTION_ID',        l_transaction_id);
+    set_attr_num('CURRENT_PERSON_ID',     l_person_id);
+    set_attr_num('CURRENT_ASSIGNMENT_ID', l_assignment_id);
+
+    set_attr('HR_APR_ORIG_SYSTEM_ATTR',   'PQH_ROLE');
+    set_attr('HR_APR_ITEM_CLASS_ATTR',    'header');
+    set_attr_num('HR_APR_ITEM_ID_ATTR',   l_transaction_id);
+    set_attr('HR_APR_AUTHORITY_ATTR',     'Y');
+    set_attr('HR_APR_CATEGORY_ATTR',      'A');
+    set_attr('HR_APR_DISPLAY_NAME_ATTR',  'HRG Roles');
+    set_attr('HR_APR_SOURCE_ATTR',        '11032');
+    set_attr('HR_APR_API_INSERTION_ATTR', 'N');
+
+    set_attr('FORWARD_TO_ORIG_SYS_ATTR',    'PQH_ROLE');
+    set_attr('FORWARD_TO_ITEM_CLASS_ATTR',  'header');
+    set_attr_num('FORWARD_TO_ITEM_ID_ATTR', l_transaction_id);
+    set_attr('FORWARD_FROM_ORIG_SYS_ATTR',  'PER');
+
+    set_attr('HR_NEW_TRANSACTION', 'TIMEOUT ^ APPROVETWICE ^ HR_TRANS_MONITOR');
+    set_attr('HR_PARALLEL_ATTR',         'SERIAL');
+    set_attr_num('HR_AME_APP_ID_ATTR',   800);
+
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, '.MAIL_QUERY', NULL);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    COMMIT;
+
+    ------------------------------------------------------------
+    -- 14. Start Workflow
+    ------------------------------------------------------------
+    WF_ENGINE.STARTPROCESS('HRSSA', l_item_key);
+
+    ------------------------------------------------------------
+    -- 15. Notifications
+    ------------------------------------------------------------
+    MyDocumentNotif(
+        p_item_key        => l_item_key,
+        p_username        => l_username,
+        p_display_name    => l_display_name,
+        p_forward_to_role => l_forward_to_role,
+        p_transaction_id  => l_transaction_id,
+        x_first_notif_id  => l_notification_id
+    );
+
+    ------------------------------------------------------------
+    -- 16. Return
+    ------------------------------------------------------------
+    OPEN p_recordset FOR
+        SELECT l_transaction_id  AS transaction_id,
+               l_item_key        AS item_key,
+               l_notification_id AS notification_id,
+               'SUCCESS'         AS status,
+               'Document request submitted successfully' AS message
+        FROM DUAL;
+
+    x_return_status := 'S';
+    x_msg_data      := 'SUCCESS';
+
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        x_msg_data      := SQLERRM;
+        x_return_status := 'E';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+END AddDocumentRecord;
+
+
+/* -------------------------------------------------------------------------
+   PROCEDURE : UpdateDocumentRecord
+   ------------------------------------------------------------------------- */
+
+PROCEDURE UpdateDocumentRecord (
+    p_emp_num            IN  VARCHAR2 DEFAULT NULL,
+    p_email              IN  VARCHAR2 DEFAULT NULL,
+    p_username           IN  VARCHAR2 DEFAULT NULL,
+    x_return_status      OUT VARCHAR2,
+    x_msg_data           OUT VARCHAR2,
+    p_recordset          OUT SYS_REFCURSOR,
+    p_document_record_id   IN  NUMBER,
+    p_country            IN  VARCHAR2 DEFAULT NULL,
+    p_document_type_id   IN  NUMBER,
+    p_valid_from         IN  DATE,
+    p_valid_to           IN  DATE     DEFAULT NULL,
+    p_document_number    IN  VARCHAR2,
+    p_issued_by          IN  VARCHAR2 DEFAULT NULL,
+    p_issued_date        IN  DATE     DEFAULT NULL,
+    p_issued_at          IN  VARCHAR2 DEFAULT NULL,
+    p_issuing_authority  IN  VARCHAR2 DEFAULT NULL,
+    p_document_id        IN  VARCHAR2
+)
+IS
+    l_person_id         NUMBER;
+    l_assignment_id     NUMBER;
+    l_business_group_id NUMBER;
+    l_org_id            NUMBER;
+    l_transaction_id    NUMBER;
+    l_item_key          VARCHAR2(200);
+    l_step_id           NUMBER;
+    l_activity_id       NUMBER := 183768;
+    l_notification_id   NUMBER;
+    l_username          VARCHAR2(100);
+    l_user_id           NUMBER;
+    l_resp_id           NUMBER;
+    l_resp_appl_id      NUMBER;
+    l_display_name      VARCHAR2(240);
+    l_localization_code VARCHAR2(10);
+    l_forward_to_role   VARCHAR2(320) := 'PQH_ROLE:19013';
+
+    l_doc_type          VARCHAR2(240);
+    l_cat_code          VARCHAR2(150);
+    l_cat_name          VARCHAR2(240);
+    l_sub_cat_code      VARCHAR2(150);
+    l_sub_cat_name      VARCHAR2(240);
+    l_doc_legislation   VARCHAR2(30);
+    l_country           VARCHAR2(30);
+
+    PROCEDURE insert_value (
+        p_name     IN VARCHAR2,
+        p_datatype IN VARCHAR2,
+        p_varchar2 IN VARCHAR2 DEFAULT NULL,
+        p_number   IN NUMBER   DEFAULT NULL,
+        p_date     IN DATE     DEFAULT NULL
+    ) IS
+    BEGIN
+        INSERT INTO hr_api_transaction_values (
+            transaction_value_id, transaction_step_id, datatype, name,
+            varchar2_value, number_value, date_value,
+            original_varchar2_value, original_number_value, original_date_value,
+            created_by, creation_date, last_update_date, last_updated_by, last_update_login
+        )
+        VALUES (
+            hr_api_transaction_values_s.NEXTVAL, l_step_id, p_datatype, p_name,
+            p_varchar2, p_number, p_date,
+            p_varchar2, p_number, p_date,
+            l_user_id, SYSDATE, SYSDATE, l_user_id, fnd_global.login_id
+        );
+    END insert_value;
+
+    PROCEDURE set_attr (p_attr_name IN VARCHAR2, p_attr_value IN VARCHAR2) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr;
+
+    PROCEDURE set_attr_num (p_attr_name IN VARCHAR2, p_attr_value IN NUMBER) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRNUMBER('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr_num;
+
+BEGIN
+    x_return_status := 'E';
+    x_msg_data      := NULL;
+
+    ------------------------------------------------------------
+    -- 0. Mandatory-field validation
+    ------------------------------------------------------------
+    IF p_document_type_id IS NULL THEN
+        x_msg_data := 'Document Type Id is mandatory';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+        RETURN;
+    END IF;
+
+    IF p_document_number IS NULL THEN
+        x_msg_data := 'Document Number is mandatory';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+        RETURN;
+    END IF;
+
+    ------------------------------------------------------------
+    -- 0b. Resolve the document type from HR_DOCUMENT_TYPES_V
+    ------------------------------------------------------------
+    BEGIN
+        SELECT document_type, category_code, category_name,
+               sub_category_code, sub_category_name, legislation_code
+        INTO   l_doc_type, l_cat_code, l_cat_name,
+               l_sub_cat_code, l_sub_cat_name, l_doc_legislation
+        FROM   hr_document_types_v
+        WHERE  document_type_id = p_document_type_id
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'Invalid Document Type Id: ' || p_document_type_id;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    l_country := NVL(p_country, NVL(l_doc_legislation, 'KW'));
+
+    ------------------------------------------------------------
+    -- 1. Resolve Username
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_name
+        INTO   l_username
+        FROM (
+            SELECT fu.user_name, 1 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NOT NULL AND fu.user_name = p_username
+            UNION ALL
+            SELECT fu.user_name, 2 AS priority
+            FROM   fnd_user fu JOIN per_all_people_f papf ON fu.employee_id = papf.person_id
+            WHERE  p_username IS NULL AND p_emp_num IS NOT NULL
+            AND    papf.employee_number = p_emp_num
+            AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+            UNION ALL
+            SELECT fu.user_name, 3 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NULL AND p_emp_num IS NULL AND p_email IS NOT NULL
+            AND    UPPER(fu.email_address) = UPPER(p_email)
+        )
+        ORDER BY priority
+        FETCH FIRST 1 ROW ONLY;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN l_username := 'SYSADMIN';
+    END;
+
+    IF l_username IS NULL THEN l_username := 'SYSADMIN'; END IF;
+
+    ------------------------------------------------------------
+    -- 2. Employee Details
+    ------------------------------------------------------------
+    BEGIN
+        SELECT papf.person_id, papf.business_group_id,
+               paaf.assignment_id, paaf.organization_id
+        INTO   l_person_id, l_business_group_id, l_assignment_id, l_org_id
+        FROM   per_all_people_f papf, per_all_assignments_f paaf
+        WHERE  papf.person_id = paaf.person_id
+        AND    papf.employee_number = p_emp_num
+        AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+        AND    SYSDATE BETWEEN paaf.effective_start_date AND paaf.effective_end_date
+        AND    paaf.primary_flag = 'Y' AND paaf.assignment_type = 'E';
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'Employee not found for emp_num: ' || p_emp_num;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    ------------------------------------------------------------
+    -- 3. Display Name
+    ------------------------------------------------------------
+    BEGIN
+        SELECT full_name INTO l_display_name
+        FROM   per_all_people_f
+        WHERE  person_id = l_person_id
+        AND    SYSDATE BETWEEN effective_start_date AND effective_end_date;
+    EXCEPTION WHEN OTHERS THEN l_display_name := l_username;
+    END;
+
+    ------------------------------------------------------------
+    -- 4. Localization Code
+    ------------------------------------------------------------
+    BEGIN
+        SELECT NVL(legislation_code, 'US') INTO l_localization_code
+        FROM   per_business_groups WHERE business_group_id = l_business_group_id;
+    EXCEPTION WHEN OTHERS THEN l_localization_code := 'US';
+    END;
+
+    ------------------------------------------------------------
+    -- 5. FND User ID
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_id INTO l_user_id
+        FROM   fnd_user WHERE user_name = l_username AND ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'FND User not found: ' || l_username;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    ------------------------------------------------------------
+    -- 6. HRMS Responsibility
+    ------------------------------------------------------------
+    BEGIN
+        SELECT fr.responsibility_id, fr.application_id
+        INTO   l_resp_id, l_resp_appl_id
+        FROM   fnd_user_resp_groups_direct furg, fnd_responsibility fr
+        WHERE  furg.user_id = l_user_id
+        AND    furg.responsibility_id = fr.responsibility_id
+        AND    furg.responsibility_application_id = fr.application_id
+        AND    fr.application_id = 800
+        AND    SYSDATE BETWEEN NVL(furg.start_date, SYSDATE-1) AND NVL(furg.end_date, SYSDATE+1)
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            BEGIN
+                SELECT responsibility_id, application_id
+                INTO   l_resp_id, l_resp_appl_id
+                FROM   fnd_responsibility WHERE application_id = 800 AND ROWNUM = 1;
+            EXCEPTION WHEN OTHERS THEN
+                l_resp_id := 20003; l_resp_appl_id := 800;
+            END;
+    END;
+
+    ------------------------------------------------------------
+    -- 7. Init FND + Org Context
+    ------------------------------------------------------------
+    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    BEGIN
+        DBMS_APPLICATION_INFO.set_client_info(l_org_id);
+        MO_GLOBAL.set_policy_context('S', l_org_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    ------------------------------------------------------------
+    -- 8. Item Key
+    ------------------------------------------------------------
+    SELECT HR_WORKFLOW_ITEM_KEY_S.NEXTVAL INTO l_item_key FROM DUAL;
+
+    ------------------------------------------------------------
+    -- 9. Transaction header
+    ------------------------------------------------------------
+    SELECT hr_api_transactions_s.NEXTVAL INTO l_transaction_id FROM dual;
+
+    INSERT INTO hr_api_transactions (
+        transaction_id, item_key, TRANSACTION_PRIVILEGE, process_name, status,
+        creator_person_id, creation_date, item_type, SECTION_DISPLAY_NAME,
+        FUNCTION_ID, TRANSACTION_REF_TABLE, TRANSACTION_REF_ID, TRANSACTION_TYPE,
+        ASSIGNMENT_ID, API_ADDTNL_INFO, SELECTED_PERSON_ID, TRANSACTION_EFFECTIVE_DATE
+    )
+    VALUES (
+        l_transaction_id, l_item_key, 'PRIVATE', 'HR_PERSONAL_INFO_JSP_PRC', 'Y',
+        l_person_id, SYSDATE, 'HRSSA', 'Document Information',
+        1003065, 'HR_API_TRANSACTIONS', l_transaction_id, 'WF',
+        l_assignment_id, 'DOC_CR_NEW', l_person_id, SYSDATE
+    );
+
+    ------------------------------------------------------------
+    -- 10. Transaction Step
+    ------------------------------------------------------------
+    INSERT INTO hr_api_transaction_steps (
+        transaction_step_id, transaction_id, api_name, processing_order,
+        item_type, item_key, activity_id, creator_person_id, OBJECT_VERSION_NUMBER
+    )
+    VALUES (
+        hr_api_transaction_steps_s.NEXTVAL, l_transaction_id,
+        'HR_PROCESS_DOC_OF_RECORD_SS.PROCESS_DOR', 3,
+        'HRSSA', l_item_key, l_activity_id, l_person_id, '1'
+    )
+    RETURNING transaction_step_id INTO l_step_id;
+
+    ------------------------------------------------------------
+    -- 11. Transaction Values
+    ------------------------------------------------------------
+    insert_value('P_ACTION', 'VARCHAR2', 'INSERT', NULL, NULL);
+
+    insert_value('P_PERSON_ID',         'NUMBER',   NULL, l_person_id,         NULL);
+    insert_value('P_BUSINESS_GROUP_ID', 'NUMBER',   NULL, l_business_group_id, NULL);
+    insert_value('P_ASSIGNMENT_ID',     'NUMBER',   NULL, l_assignment_id,     NULL);
+    insert_value('P_ITEM_KEY',          'VARCHAR2', l_item_key, NULL,          NULL);
+    insert_value('P_ITEM_TYPE',         'VARCHAR2', 'HRSSA',    NULL,          NULL);
+
+    insert_value('P_CONTACT_OPERATION',    'VARCHAR2', 'DOC_CR_NEW',      NULL, NULL);
+    insert_value('P_PROCESS_SECTION_NAME', 'VARCHAR2', 'CREATE_DOCUMENT', NULL, NULL);
+    insert_value('P_REVIEW_PROC_CALL',     'VARCHAR2', 'HrDocuments',     NULL, NULL);
+
+    insert_value('P_COUNTRY',             'VARCHAR2', l_country,           NULL, NULL);
+    insert_value('P_DOCUMENT_TYPE_ID',    'NUMBER',   NULL, p_document_type_id, NULL);
+    insert_value('P_DOCUMENT_TYPE',       'VARCHAR2', l_doc_type,          NULL, NULL);
+    insert_value('P_CATEGORY_CODE',       'VARCHAR2', l_cat_code,          NULL, NULL);
+    insert_value('P_CATEGORY_NAME',       'VARCHAR2', l_cat_name,          NULL, NULL);
+    insert_value('P_SUB_CATEGORY_CODE',   'VARCHAR2', l_sub_cat_code,      NULL, NULL);
+    insert_value('P_SUB_CATEGORY_NAME',   'VARCHAR2', l_sub_cat_name,      NULL, NULL);
+    insert_value('P_VALID_FROM',          'DATE',     NULL, NULL,          p_valid_from);
+    insert_value('P_VALID_TO',            'DATE',     NULL, NULL,          p_valid_to);
+    insert_value('P_DOCUMENT_NUMBER',     'VARCHAR2', p_document_number,   NULL, NULL);
+    insert_value('P_ISSUED_BY',           'VARCHAR2', p_issued_by,         NULL, NULL);
+    insert_value('P_ISSUED_DATE',         'DATE',     NULL, NULL,          p_issued_date);
+    insert_value('P_ISSUED_AT',           'VARCHAR2', p_issued_at,         NULL, NULL);
+    insert_value('P_ISSUING_AUTHORITY',   'VARCHAR2', p_issuing_authority, NULL, NULL);
+    insert_value('P_DOCUMENT_ID',   'VARCHAR2', p_document_id, NULL, NULL);
+    insert_value('P_DOCUMENT_RECORD_ID',   'VARCHAR2', NULL, p_document_record_id, NULL);
+
+    insert_value('P_WORKFLOW_TYPE',   'VARCHAR2', 'Add Document', NULL, NULL);
+    insert_value('P_LOGIN_PERSON_ID', 'NUMBER',   NULL, l_person_id,   NULL);
+    insert_value('P_ACTIVITY_ID',     'NUMBER',   NULL, l_activity_id, NULL);
+    insert_value('P_REVIEW_ACTID',    'NUMBER',   NULL, l_activity_id, NULL);
+
+    ------------------------------------------------------------
+    -- 12. Create Workflow Process
+    ------------------------------------------------------------
+    WF_ENGINE.CREATEPROCESS('HRSSA', l_item_key, 'HR_PERSONAL_INFO_JSP_PRC');
+
+    ------------------------------------------------------------
+    -- 13. Workflow Attributes
+    ------------------------------------------------------------
+    set_attr('APPROVAL_CREATOR_DISPLAY_NAME',   l_display_name);
+    set_attr('APPROVAL_CREATOR_USERNAME',       l_username);
+    set_attr('APPROVAL_GENERIC_URL',
+        'JSP:/OA_HTML/OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&NtfId=-&#NID-' ||
+        '&retainAM=Y&OAFunc=HR_PERINFO_SS');
+    set_attr('COMMON_ATTRIBUTE_FOR_MESSAGES',   'OA.jsp');
+    set_attr('IMG_VIEW_ACTION',                 '/OA_HTML/');
+    set_attr('OTA_SKIP_REVIEW_PAGE',            'NO');
+    set_attr('USER_NAME',                       l_username);
+    set_attr('CREATOR_PERSON_USERNAME',         l_username);
+    set_attr('CURRENT_PERSON_USERNAME',         l_username);
+    set_attr('CREATOR_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('CURRENT_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('FORWARD_FROM_USERNAME',           l_username);
+    set_attr('FORWARD_FROM_DISPLAY_NAME',       l_display_name);
+    set_attr('FORWARD_TO_USERNAME',             'PQH_ROLE:19013');
+    set_attr('FORWARD_TO_DISPLAY_NAME',         'HRG Roles');
+    set_attr('FORWARD_TO_USER',                 'to HRG Roles');
+    set_attr('HR_AME_APP_ID_ATTR',              '800');
+    set_attr('HR_AME_TRAN_TYPE_ATTR',           'SSHRMS');
+    set_attr('HR_RUNTIME_APPROVAL_REQ_FLAG',    'YES_DYNAMIC');
+    set_attr('HR_APPROVAL_PRC_VERSION',         'V5');
+    set_attr('HR_APR_NAME_ATTR',                'PQH_ROLE:19013');
+    set_attr('HR_APPR_LIST_CLEAR_ON_REJECT',    'Y');
+    set_attr('HR_APPR_NTF_ON_REJ_REQD',         'N');
+    set_attr('HR_BLOCK_ATTR',                   'Y');
+    set_attr('ON_SUBMIT_NTF_MSG_ATTR',          'HR_EMBED_NTF_ONSUBMIT_FWD_MSG1');
+    set_attr('ON_APPROVAL_NTF_MSG_ATTR',        'HR_NOTIFY_ONAPPR_FWD_MSG1');
+    set_attr('FYI_NTF_DETAILS',                 'Y');
+    set_attr('HR_REVIEW_TEMPLATE_RN_ATTR',      'HR_REVIEWRN_NTF');
+    set_attr('PROCESS_NAME',                    'HR_PERSONAL_INFO_JSP_PRC');
+    set_attr('PROCESS_DISPLAY_NAME',            'Personal Information - Document Information');
+    set_attr('PROCESS_ORDER_STRING',
+        '%183177%1%183172%2%183768%3%183776%4%183764%5%');
+    set_attr_num('HR_FIRST_ACTIVITY_ID',        183177);
+    set_attr('HR_TRANS_PROCESS_DISPLAY_NAME',
+        'plsql:hr_workflow_ss.getProcessDisplayName/&#NID');
+    set_attr('PRC_MULTIPLE_FOR_APPROVALS',      'IGNORE');
+    set_attr('PERFORMER',                       'SYSADMIN');
+    set_attr('ENROLL_IN_CLASS_APPROVAL_MODE',   'SELF_BOOKING');
+    set_attr('HR_OAF_NAVIGATION_ATTR',          'Y');
+    set_attr('HR_OAF_EDIT_URL_ATTR',            'PQH_SS_EFFDATE');
+    set_attr('HR_OAF_RFC_URL_ATTR',
+        'JSP:/OA_HTML/OA.jsp?page=/oracle/apps/pqh/selfservice' ||
+        '/workflow/webui/ReturnForCorrPG&retainAM=Y&NtfId=-&#NID-');
+    set_attr('HR_GENERIC_URL_REDIRECT',
+        'OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&OAFunc=HR_PERINFO_SS');
+    set_attr('HR_PERZ_FUNCTION_NAME_ATTR',      'HR_PERINFO_SS');
+    set_attr('HR_QUICK_FUNCTION',               'No');
+    set_attr('HR_VIEW_PENDING',                 'N');
+    set_attr('HR_EDA_MODE',                     'N');
+    set_attr('HR_PERZ_LOCALIZATION_CODE_ATTR',  'KW');
+    set_attr('HR_PERZ_ORGANIZATION_ID_ATTR',    '21');
+    set_attr('HR_SECTION_DISPLAY_NAME',         'Document Information');
+    set_attr('HR_REVIEW_HEADER_STYLE',          'PER_HEADER');
+    set_attr('HR_PERINFO_PROCESS_SECTION',      'CONTACTS');
+    set_attr('HR_PERINFO_ACTION_TYPE',          'ADD_OR_UPDATE');
+    set_attr('HR_SELECTED_PERSON_TYPE_ATTR',    'E');
+    set_attr('TRANSACTION_PRIVILEGE',           'PRIVATE');
+    set_attr('HR_RESTRICT_EDIT_ATTR',           'N');
+    set_attr('HR_RESTRICT_RFC_ATTR',            'N');
+    set_attr('HR_CUSTOM_RETURN_FOR_CORR',       'N');
+    set_attr('HR_TERM_SUP_FLAG',                'N');
+    set_attr('SAVE_ATTACHMENT',                 'Y');
+    set_attr('SAVE_FOR_LATER',                  'N');
+    set_attr('HR_SALARY_BASIS_CHANGE_TOKEN',    'Salary Basis Change');
+    set_attr('HR_CCMGR_COST_CENTER_LIST',
+        'plsqlclob:hr_ccmgr_ss.get_noaccess_list/&CURRENT_PERSON_ID');
+    set_attr('HR_DEPT_EMAIL',                   'TEC2579KQ');
+    set_attr('TRAN_SUBMIT',                     'Y');
+    set_attr('P_CALLED_FROM',                   'HR_PERINFO_SS');
+    set_attr('P_EFFECTIVE_DATE',                TO_CHAR(SYSDATE, 'YYYY-MM-DD'));
+    set_attr('P_ASSIGNMENT_ID',                 TO_CHAR(l_assignment_id));
+    set_attr('HR_NTF_ATTACHMENTS_ATTR',
+        'FND:entity=PQH_SS_ATTACHMENT&pk1name=TransactionId&pk1value='
+        || TO_CHAR(l_transaction_id));
+    set_attr('HR_ADDITIONAL_JSP_PARAMS_ATTR',
+        '&pPersonId=' || TO_CHAR(l_person_id) ||
+        '&pProcessName=HR_PERSONAL_INFO_JSP_PRC' ||
+        '&pItemType=HRSSA&pCalledFrom=HR_PERINFO_SS&pEffectiveDate=');
+
+    set_attr_num('TRANSACTION_ID',        l_transaction_id);
+    set_attr_num('CURRENT_PERSON_ID',     l_person_id);
+    set_attr_num('CURRENT_ASSIGNMENT_ID', l_assignment_id);
+
+    set_attr('HR_APR_ORIG_SYSTEM_ATTR',   'PQH_ROLE');
+    set_attr('HR_APR_ITEM_CLASS_ATTR',    'header');
+    set_attr_num('HR_APR_ITEM_ID_ATTR',   l_transaction_id);
+    set_attr('HR_APR_AUTHORITY_ATTR',     'Y');
+    set_attr('HR_APR_CATEGORY_ATTR',      'A');
+    set_attr('HR_APR_DISPLAY_NAME_ATTR',  'HRG Roles');
+    set_attr('HR_APR_SOURCE_ATTR',        '11032');
+    set_attr('HR_APR_API_INSERTION_ATTR', 'N');
+
+    set_attr('FORWARD_TO_ORIG_SYS_ATTR',    'PQH_ROLE');
+    set_attr('FORWARD_TO_ITEM_CLASS_ATTR',  'header');
+    set_attr_num('FORWARD_TO_ITEM_ID_ATTR', l_transaction_id);
+    set_attr('FORWARD_FROM_ORIG_SYS_ATTR',  'PER');
+
+    set_attr('HR_NEW_TRANSACTION', 'TIMEOUT ^ APPROVETWICE ^ HR_TRANS_MONITOR');
+    set_attr('HR_PARALLEL_ATTR',         'SERIAL');
+    set_attr_num('HR_AME_APP_ID_ATTR',   800);
+
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, '.MAIL_QUERY', NULL);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    COMMIT;
+
+    ------------------------------------------------------------
+    -- 14. Start Workflow
+    ------------------------------------------------------------
+    WF_ENGINE.STARTPROCESS('HRSSA', l_item_key);
+
+    ------------------------------------------------------------
+    -- 15. Notifications
+    ------------------------------------------------------------
+    MyDocumentNotif(
+        p_item_key        => l_item_key,
+        p_username        => l_username,
+        p_display_name    => l_display_name,
+        p_forward_to_role => l_forward_to_role,
+        p_transaction_id  => l_transaction_id,
+        x_first_notif_id  => l_notification_id
+    );
+
+    ------------------------------------------------------------
+    -- 16. Return
+    ------------------------------------------------------------
+    OPEN p_recordset FOR
+        SELECT l_transaction_id  AS transaction_id,
+               l_item_key        AS item_key,
+               l_notification_id AS notification_id,
+               'SUCCESS'         AS status,
+               'Document request submitted successfully' AS message
+        FROM DUAL;
+
+    x_return_status := 'S';
+    x_msg_data      := 'SUCCESS';
+
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        x_msg_data      := SQLERRM;
+        x_return_status := 'E';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+END UpdateDocumentRecord;
+
+
+
+/* -------------------------------------------------------------------------
+   PROCEDURE : DeleteDocumentRecord
+   ------------------------------------------------------------------------- */
+
+PROCEDURE DeleteDocumentRecord (
+      p_emp_num            IN  VARCHAR2 DEFAULT NULL,
+      p_email              IN  VARCHAR2 DEFAULT NULL,
+      p_username           IN  VARCHAR2 DEFAULT NULL,
+      x_return_status      OUT VARCHAR2,
+      x_msg_data           OUT VARCHAR2,
+      p_recordset          OUT SYS_REFCURSOR,
+      p_document_record_id   IN  NUMBER      
+  )
+IS
+    l_person_id         NUMBER;
+    l_assignment_id     NUMBER;
+    l_business_group_id NUMBER;
+    l_org_id            NUMBER;
+    l_transaction_id    NUMBER;
+    l_item_key          VARCHAR2(200);
+    l_step_id           NUMBER;
+    l_activity_id       NUMBER := 183768;
+    l_notification_id   NUMBER;
+    l_username          VARCHAR2(100);
+    l_user_id           NUMBER;
+    l_resp_id           NUMBER;
+    l_resp_appl_id      NUMBER;
+    l_display_name      VARCHAR2(240);
+    l_localization_code VARCHAR2(10);
+    l_forward_to_role   VARCHAR2(320) := 'PQH_ROLE:19013';
+
+    l_doc_type          VARCHAR2(240);
+    l_cat_code          VARCHAR2(150);
+    l_cat_name          VARCHAR2(240);
+    l_sub_cat_code      VARCHAR2(150);
+    l_sub_cat_name      VARCHAR2(240);
+    l_doc_legislation   VARCHAR2(30);
+    l_country           VARCHAR2(30);
+
+    PROCEDURE insert_value (
+        p_name     IN VARCHAR2,
+        p_datatype IN VARCHAR2,
+        p_varchar2 IN VARCHAR2 DEFAULT NULL,
+        p_number   IN NUMBER   DEFAULT NULL,
+        p_date     IN DATE     DEFAULT NULL
+    ) IS
+    BEGIN
+        INSERT INTO hr_api_transaction_values (
+            transaction_value_id, transaction_step_id, datatype, name,
+            varchar2_value, number_value, date_value,
+            original_varchar2_value, original_number_value, original_date_value,
+            created_by, creation_date, last_update_date, last_updated_by, last_update_login
+        )
+        VALUES (
+            hr_api_transaction_values_s.NEXTVAL, l_step_id, p_datatype, p_name,
+            p_varchar2, p_number, p_date,
+            p_varchar2, p_number, p_date,
+            l_user_id, SYSDATE, SYSDATE, l_user_id, fnd_global.login_id
+        );
+    END insert_value;
+
+    PROCEDURE set_attr (p_attr_name IN VARCHAR2, p_attr_value IN VARCHAR2) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr;
+
+    PROCEDURE set_attr_num (p_attr_name IN VARCHAR2, p_attr_value IN NUMBER) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRNUMBER('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr_num;
+
+BEGIN
+    x_return_status := 'E';
+    x_msg_data      := NULL;
+
+    ------------------------------------------------------------
+    -- 0. Mandatory-field validation
+    ------------------------------------------------------------
+--    IF p_document_type_id IS NULL THEN
+--        x_msg_data := 'Document Type Id is mandatory';
+--        OPEN p_recordset FOR
+--            SELECT NULL AS transaction_id, NULL AS item_key,
+--                   NULL AS notification_id, 'ERROR' AS status,
+--                   x_msg_data AS message FROM DUAL;
+--        RETURN;
+--    END IF;
+
+--    IF p_document_number IS NULL THEN
+--        x_msg_data := 'Document Number is mandatory';
+--        OPEN p_recordset FOR
+--            SELECT NULL AS transaction_id, NULL AS item_key,
+--                   NULL AS notification_id, 'ERROR' AS status,
+--                   x_msg_data AS message FROM DUAL;
+--        RETURN;
+--    END IF;
+
+    ------------------------------------------------------------
+    -- 0b. Resolve the document type from HR_DOCUMENT_TYPES_V
+    ------------------------------------------------------------
+--    BEGIN
+--        SELECT document_type, category_code, category_name,
+--               sub_category_code, sub_category_name, legislation_code
+--        INTO   l_doc_type, l_cat_code, l_cat_name,
+--               l_sub_cat_code, l_sub_cat_name, l_doc_legislation
+--        FROM   hr_document_types_v
+--        WHERE  document_type_id = p_document_type_id
+--        AND    ROWNUM = 1;
+--    EXCEPTION
+--        WHEN NO_DATA_FOUND THEN
+--            x_msg_data := 'Invalid Document Type Id: ' || p_document_type_id;
+--            OPEN p_recordset FOR
+--                SELECT NULL AS transaction_id, NULL AS item_key,
+--                       NULL AS notification_id, 'ERROR' AS status,
+--                       x_msg_data AS message FROM DUAL;
+--            RETURN;
+--    END;
+--
+--    l_country := NVL(p_country, NVL(l_doc_legislation, 'KW'));
+
+    ------------------------------------------------------------
+    -- 1. Resolve Username
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_name
+        INTO   l_username
+        FROM (
+            SELECT fu.user_name, 1 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NOT NULL AND fu.user_name = p_username
+            UNION ALL
+            SELECT fu.user_name, 2 AS priority
+            FROM   fnd_user fu JOIN per_all_people_f papf ON fu.employee_id = papf.person_id
+            WHERE  p_username IS NULL AND p_emp_num IS NOT NULL
+            AND    papf.employee_number = p_emp_num
+            AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+            UNION ALL
+            SELECT fu.user_name, 3 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NULL AND p_emp_num IS NULL AND p_email IS NOT NULL
+            AND    UPPER(fu.email_address) = UPPER(p_email)
+        )
+        ORDER BY priority
+        FETCH FIRST 1 ROW ONLY;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN l_username := 'SYSADMIN';
+    END;
+
+    IF l_username IS NULL THEN l_username := 'SYSADMIN'; END IF;
+
+    ------------------------------------------------------------
+    -- 2. Employee Details
+    ------------------------------------------------------------
+    BEGIN
+        SELECT papf.person_id, papf.business_group_id,
+               paaf.assignment_id, paaf.organization_id
+        INTO   l_person_id, l_business_group_id, l_assignment_id, l_org_id
+        FROM   per_all_people_f papf, per_all_assignments_f paaf
+        WHERE  papf.person_id = paaf.person_id
+        AND    papf.employee_number = p_emp_num
+        AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+        AND    SYSDATE BETWEEN paaf.effective_start_date AND paaf.effective_end_date
+        AND    paaf.primary_flag = 'Y' AND paaf.assignment_type = 'E';
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'Employee not found for emp_num: ' || p_emp_num;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    ------------------------------------------------------------
+    -- 3. Display Name
+    ------------------------------------------------------------
+    BEGIN
+        SELECT full_name INTO l_display_name
+        FROM   per_all_people_f
+        WHERE  person_id = l_person_id
+        AND    SYSDATE BETWEEN effective_start_date AND effective_end_date;
+    EXCEPTION WHEN OTHERS THEN l_display_name := l_username;
+    END;
+
+    ------------------------------------------------------------
+    -- 4. Localization Code
+    ------------------------------------------------------------
+    BEGIN
+        SELECT NVL(legislation_code, 'US') INTO l_localization_code
+        FROM   per_business_groups WHERE business_group_id = l_business_group_id;
+    EXCEPTION WHEN OTHERS THEN l_localization_code := 'US';
+    END;
+
+    ------------------------------------------------------------
+    -- 5. FND User ID
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_id INTO l_user_id
+        FROM   fnd_user WHERE user_name = l_username AND ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'FND User not found: ' || l_username;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+
+    ------------------------------------------------------------
+    -- 6. HRMS Responsibility
+    ------------------------------------------------------------
+    BEGIN
+        SELECT fr.responsibility_id, fr.application_id
+        INTO   l_resp_id, l_resp_appl_id
+        FROM   fnd_user_resp_groups_direct furg, fnd_responsibility fr
+        WHERE  furg.user_id = l_user_id
+        AND    furg.responsibility_id = fr.responsibility_id
+        AND    furg.responsibility_application_id = fr.application_id
+        AND    fr.application_id = 800
+        AND    SYSDATE BETWEEN NVL(furg.start_date, SYSDATE-1) AND NVL(furg.end_date, SYSDATE+1)
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            BEGIN
+                SELECT responsibility_id, application_id
+                INTO   l_resp_id, l_resp_appl_id
+                FROM   fnd_responsibility WHERE application_id = 800 AND ROWNUM = 1;
+            EXCEPTION WHEN OTHERS THEN
+                l_resp_id := 20003; l_resp_appl_id := 800;
+            END;
+    END;
+
+    ------------------------------------------------------------
+    -- 7. Init FND + Org Context
+    ------------------------------------------------------------
+    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    BEGIN
+        DBMS_APPLICATION_INFO.set_client_info(l_org_id);
+        MO_GLOBAL.set_policy_context('S', l_org_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    ------------------------------------------------------------
+    -- 8. Item Key
+    ------------------------------------------------------------
+    SELECT HR_WORKFLOW_ITEM_KEY_S.NEXTVAL INTO l_item_key FROM DUAL;
+
+    ------------------------------------------------------------
+    -- 9. Transaction header
+    ------------------------------------------------------------
+    SELECT hr_api_transactions_s.NEXTVAL INTO l_transaction_id FROM dual;
+
+    INSERT INTO hr_api_transactions (
+        transaction_id, item_key, TRANSACTION_PRIVILEGE, process_name, status,
+        creator_person_id, creation_date, item_type, SECTION_DISPLAY_NAME,
+        FUNCTION_ID, TRANSACTION_REF_TABLE, TRANSACTION_REF_ID, TRANSACTION_TYPE,
+        ASSIGNMENT_ID, API_ADDTNL_INFO, SELECTED_PERSON_ID, TRANSACTION_EFFECTIVE_DATE
+    )
+    VALUES (
+        l_transaction_id, l_item_key, 'PRIVATE', 'HR_PERSONAL_INFO_JSP_PRC', 'Y',
+        l_person_id, SYSDATE, 'HRSSA', 'Document Information',
+        1003065, 'HR_API_TRANSACTIONS', l_transaction_id, 'WF',
+        l_assignment_id, 'DOC_CR_NEW', l_person_id, SYSDATE
+    );
+
+    ------------------------------------------------------------
+    -- 10. Transaction Step
+    ------------------------------------------------------------
+    INSERT INTO hr_api_transaction_steps (
+        transaction_step_id, transaction_id, api_name, processing_order,
+        item_type, item_key, activity_id, creator_person_id, OBJECT_VERSION_NUMBER
+    )
+    VALUES (
+        hr_api_transaction_steps_s.NEXTVAL, l_transaction_id,
+        'HR_PROCESS_DOC_OF_RECORD_SS.PROCESS_DOR', 3,
+        'HRSSA', l_item_key, l_activity_id, l_person_id, '1'
+    )
+    RETURNING transaction_step_id INTO l_step_id;
+
+    ------------------------------------------------------------
+    -- 11. Transaction Values
+    ------------------------------------------------------------
+    insert_value('P_ACTION', 'VARCHAR2', 'INSERT', NULL, NULL);
+
+    insert_value('P_PERSON_ID',         'NUMBER',   NULL, l_person_id,         NULL);
+    insert_value('P_BUSINESS_GROUP_ID', 'NUMBER',   NULL, l_business_group_id, NULL);
+    insert_value('P_ASSIGNMENT_ID',     'NUMBER',   NULL, l_assignment_id,     NULL);
+    insert_value('P_ITEM_KEY',          'VARCHAR2', l_item_key, NULL,          NULL);
+    insert_value('P_ITEM_TYPE',         'VARCHAR2', 'HRSSA',    NULL,          NULL);
+
+    insert_value('P_CONTACT_OPERATION',    'VARCHAR2', 'DOC_CR_NEW',      NULL, NULL);
+    insert_value('P_PROCESS_SECTION_NAME', 'VARCHAR2', 'CREATE_DOCUMENT', NULL, NULL);
+    insert_value('P_REVIEW_PROC_CALL',     'VARCHAR2', 'HrDocuments',     NULL, NULL);
+
+  
+    insert_value('P_DOCUMENT_RECORD_ID',   'VARCHAR2', NULL, p_document_record_id, NULL);
+
+    insert_value('P_WORKFLOW_TYPE',   'VARCHAR2', 'Add Document', NULL, NULL);
+    insert_value('P_LOGIN_PERSON_ID', 'NUMBER',   NULL, l_person_id,   NULL);
+    insert_value('P_ACTIVITY_ID',     'NUMBER',   NULL, l_activity_id, NULL);
+    insert_value('P_REVIEW_ACTID',    'NUMBER',   NULL, l_activity_id, NULL);
+
+    ------------------------------------------------------------
+    -- 12. Create Workflow Process
+    ------------------------------------------------------------
+    WF_ENGINE.CREATEPROCESS('HRSSA', l_item_key, 'HR_PERSONAL_INFO_JSP_PRC');
+
+    ------------------------------------------------------------
+    -- 13. Workflow Attributes
+    ------------------------------------------------------------
+    set_attr('APPROVAL_CREATOR_DISPLAY_NAME',   l_display_name);
+    set_attr('APPROVAL_CREATOR_USERNAME',       l_username);
+    set_attr('APPROVAL_GENERIC_URL',
+        'JSP:/OA_HTML/OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&NtfId=-&#NID-' ||
+        '&retainAM=Y&OAFunc=HR_PERINFO_SS');
+    set_attr('COMMON_ATTRIBUTE_FOR_MESSAGES',   'OA.jsp');
+    set_attr('IMG_VIEW_ACTION',                 '/OA_HTML/');
+    set_attr('OTA_SKIP_REVIEW_PAGE',            'NO');
+    set_attr('USER_NAME',                       l_username);
+    set_attr('CREATOR_PERSON_USERNAME',         l_username);
+    set_attr('CURRENT_PERSON_USERNAME',         l_username);
+    set_attr('CREATOR_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('CURRENT_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('FORWARD_FROM_USERNAME',           l_username);
+    set_attr('FORWARD_FROM_DISPLAY_NAME',       l_display_name);
+    set_attr('FORWARD_TO_USERNAME',             'PQH_ROLE:19013');
+    set_attr('FORWARD_TO_DISPLAY_NAME',         'HRG Roles');
+    set_attr('FORWARD_TO_USER',                 'to HRG Roles');
+    set_attr('HR_AME_APP_ID_ATTR',              '800');
+    set_attr('HR_AME_TRAN_TYPE_ATTR',           'SSHRMS');
+    set_attr('HR_RUNTIME_APPROVAL_REQ_FLAG',    'YES_DYNAMIC');
+    set_attr('HR_APPROVAL_PRC_VERSION',         'V5');
+    set_attr('HR_APR_NAME_ATTR',                'PQH_ROLE:19013');
+    set_attr('HR_APPR_LIST_CLEAR_ON_REJECT',    'Y');
+    set_attr('HR_APPR_NTF_ON_REJ_REQD',         'N');
+    set_attr('HR_BLOCK_ATTR',                   'Y');
+    set_attr('ON_SUBMIT_NTF_MSG_ATTR',          'HR_EMBED_NTF_ONSUBMIT_FWD_MSG1');
+    set_attr('ON_APPROVAL_NTF_MSG_ATTR',        'HR_NOTIFY_ONAPPR_FWD_MSG1');
+    set_attr('FYI_NTF_DETAILS',                 'Y');
+    set_attr('HR_REVIEW_TEMPLATE_RN_ATTR',      'HR_REVIEWRN_NTF');
+    set_attr('PROCESS_NAME',                    'HR_PERSONAL_INFO_JSP_PRC');
+    set_attr('PROCESS_DISPLAY_NAME',            'Personal Information - Document Information');
+    set_attr('PROCESS_ORDER_STRING',
+        '%183177%1%183172%2%183768%3%183776%4%183764%5%');
+    set_attr_num('HR_FIRST_ACTIVITY_ID',        183177);
+    set_attr('HR_TRANS_PROCESS_DISPLAY_NAME',
+        'plsql:hr_workflow_ss.getProcessDisplayName/&#NID');
+    set_attr('PRC_MULTIPLE_FOR_APPROVALS',      'IGNORE');
+    set_attr('PERFORMER',                       'SYSADMIN');
+    set_attr('ENROLL_IN_CLASS_APPROVAL_MODE',   'SELF_BOOKING');
+    set_attr('HR_OAF_NAVIGATION_ATTR',          'Y');
+    set_attr('HR_OAF_EDIT_URL_ATTR',            'PQH_SS_EFFDATE');
+    set_attr('HR_OAF_RFC_URL_ATTR',
+        'JSP:/OA_HTML/OA.jsp?page=/oracle/apps/pqh/selfservice' ||
+        '/workflow/webui/ReturnForCorrPG&retainAM=Y&NtfId=-&#NID-');
+    set_attr('HR_GENERIC_URL_REDIRECT',
+        'OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&OAFunc=HR_PERINFO_SS');
+    set_attr('HR_PERZ_FUNCTION_NAME_ATTR',      'HR_PERINFO_SS');
+    set_attr('HR_QUICK_FUNCTION',               'No');
+    set_attr('HR_VIEW_PENDING',                 'N');
+    set_attr('HR_EDA_MODE',                     'N');
+    set_attr('HR_PERZ_LOCALIZATION_CODE_ATTR',  'KW');
+    set_attr('HR_PERZ_ORGANIZATION_ID_ATTR',    '21');
+    set_attr('HR_SECTION_DISPLAY_NAME',         'Document Information');
+    set_attr('HR_REVIEW_HEADER_STYLE',          'PER_HEADER');
+    set_attr('HR_PERINFO_PROCESS_SECTION',      'CONTACTS');
+    set_attr('HR_PERINFO_ACTION_TYPE',          'ADD_OR_UPDATE');
+    set_attr('HR_SELECTED_PERSON_TYPE_ATTR',    'E');
+    set_attr('TRANSACTION_PRIVILEGE',           'PRIVATE');
+    set_attr('HR_RESTRICT_EDIT_ATTR',           'N');
+    set_attr('HR_RESTRICT_RFC_ATTR',            'N');
+    set_attr('HR_CUSTOM_RETURN_FOR_CORR',       'N');
+    set_attr('HR_TERM_SUP_FLAG',                'N');
+    set_attr('SAVE_ATTACHMENT',                 'Y');
+    set_attr('SAVE_FOR_LATER',                  'N');
+    set_attr('HR_SALARY_BASIS_CHANGE_TOKEN',    'Salary Basis Change');
+    set_attr('HR_CCMGR_COST_CENTER_LIST',
+        'plsqlclob:hr_ccmgr_ss.get_noaccess_list/&CURRENT_PERSON_ID');
+    set_attr('HR_DEPT_EMAIL',                   'TEC2579KQ');
+    set_attr('TRAN_SUBMIT',                     'Y');
+    set_attr('P_CALLED_FROM',                   'HR_PERINFO_SS');
+    set_attr('P_EFFECTIVE_DATE',                TO_CHAR(SYSDATE, 'YYYY-MM-DD'));
+    set_attr('P_ASSIGNMENT_ID',                 TO_CHAR(l_assignment_id));
+    set_attr('HR_NTF_ATTACHMENTS_ATTR',
+        'FND:entity=PQH_SS_ATTACHMENT&pk1name=TransactionId&pk1value='
+        || TO_CHAR(l_transaction_id));
+    set_attr('HR_ADDITIONAL_JSP_PARAMS_ATTR',
+        '&pPersonId=' || TO_CHAR(l_person_id) ||
+        '&pProcessName=HR_PERSONAL_INFO_JSP_PRC' ||
+        '&pItemType=HRSSA&pCalledFrom=HR_PERINFO_SS&pEffectiveDate=');
+
+    set_attr_num('TRANSACTION_ID',        l_transaction_id);
+    set_attr_num('CURRENT_PERSON_ID',     l_person_id);
+    set_attr_num('CURRENT_ASSIGNMENT_ID', l_assignment_id);
+
+    set_attr('HR_APR_ORIG_SYSTEM_ATTR',   'PQH_ROLE');
+    set_attr('HR_APR_ITEM_CLASS_ATTR',    'header');
+    set_attr_num('HR_APR_ITEM_ID_ATTR',   l_transaction_id);
+    set_attr('HR_APR_AUTHORITY_ATTR',     'Y');
+    set_attr('HR_APR_CATEGORY_ATTR',      'A');
+    set_attr('HR_APR_DISPLAY_NAME_ATTR',  'HRG Roles');
+    set_attr('HR_APR_SOURCE_ATTR',        '11032');
+    set_attr('HR_APR_API_INSERTION_ATTR', 'N');
+
+    set_attr('FORWARD_TO_ORIG_SYS_ATTR',    'PQH_ROLE');
+    set_attr('FORWARD_TO_ITEM_CLASS_ATTR',  'header');
+    set_attr_num('FORWARD_TO_ITEM_ID_ATTR', l_transaction_id);
+    set_attr('FORWARD_FROM_ORIG_SYS_ATTR',  'PER');
+
+    set_attr('HR_NEW_TRANSACTION', 'TIMEOUT ^ APPROVETWICE ^ HR_TRANS_MONITOR');
+    set_attr('HR_PARALLEL_ATTR',         'SERIAL');
+    set_attr_num('HR_AME_APP_ID_ATTR',   800);
+
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, '.MAIL_QUERY', NULL);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+
+    COMMIT;
+
+    ------------------------------------------------------------
+    -- 14. Start Workflow
+    ------------------------------------------------------------
+    WF_ENGINE.STARTPROCESS('HRSSA', l_item_key);
+
+    ------------------------------------------------------------
+    -- 15. Notifications
+    ------------------------------------------------------------
+    MyDocumentNotif(
+        p_item_key        => l_item_key,
+        p_username        => l_username,
+        p_display_name    => l_display_name,
+        p_forward_to_role => l_forward_to_role,
+        p_transaction_id  => l_transaction_id,
+        x_first_notif_id  => l_notification_id
+    );
+
+    ------------------------------------------------------------
+    -- 16. Return
+    ------------------------------------------------------------
+    OPEN p_recordset FOR
+        SELECT l_transaction_id  AS transaction_id,
+               l_item_key        AS item_key,
+               l_notification_id AS notification_id,
+               'SUCCESS'         AS status,
+               'Document request submitted successfully' AS message
+        FROM DUAL;
+
+    x_return_status := 'S';
+    x_msg_data      := 'SUCCESS';
+
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        x_msg_data      := SQLERRM;
+        x_return_status := 'E';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+END DeleteDocumentRecord;
+
+
+
+PROCEDURE EventRegistrationNotif (
+    p_item_key           IN  VARCHAR2,
+    p_username           IN  VARCHAR2,
+    p_display_name       IN  VARCHAR2,
+    p_forward_to_role    IN  VARCHAR2,
+    p_transaction_id     IN  NUMBER,
+    x_first_notif_id     OUT NUMBER
+)
+IS
+    l_nid                   NUMBER;
+    l_act_id_fwd            NUMBER := 176980;
+    l_act_id_appr           NUMBER := 176954;
+    l_context_fwd           VARCHAR2(200);
+    l_context_appr          VARCHAR2(200);
+    l_group_nid             NUMBER;
+    l_first_approver_nid    NUMBER;
+    l_notification_id       NUMBER;
+    l_username              VARCHAR2(100);
+    l_forward_to_role_local VARCHAR2(320);
+BEGIN
+    l_username              := p_username;
+    l_forward_to_role_local := p_forward_to_role;
+ 
+    l_context_fwd  := 'HRSSA:' || p_item_key || ':' || l_act_id_fwd;
+    l_context_appr := 'HRSSA:' || p_item_key || ':' || l_act_id_appr;
+ 
+    --------------------------------------------------------
+    -- 1. Submitter FYI Notification
+    --------------------------------------------------------
+    l_nid := WF_NOTIFICATION.SEND(
+                 role     => p_username,
+                 msg_type => 'HRSSA',
+                 msg_name => 'HR_EMBD_NTFY_APPROVAL_FWD_MSG'
+             );
+ 
+    BEGIN
+        WF_NOTIFICATION.SETATTRTEXT(l_nid, 'PROCESS_DISPLAY_NAME',
+            'Personal Information - Event Registration');
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    BEGIN
+        WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FORWARD_TO_DISPLAY_NAME', 'HRG Roles');
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    BEGIN
+        WF_NOTIFICATION.SETATTRNUMBER(l_nid, 'TRANSACTION_ID', p_transaction_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    UPDATE wf_notifications
+    SET    callback           = 'WF_ENGINE.CB',
+           context            = l_context_fwd,
+           original_recipient = p_username,
+           from_user          = 'SYSADMIN',
+           to_user            = p_display_name,
+           from_role          = 'SYSADMIN',
+           item_key           = p_item_key,
+           due_date           = SYSDATE + 365,
+           end_date           = NULL,
+           status             = 'OPEN'
+    WHERE  notification_id = l_nid;
+ 
+    l_notification_id := l_nid;
+    x_first_notif_id  := l_nid;
+ 
+    --------------------------------------------------------
+    -- 2. Approver Notifications (single level - PQH_ROLE:19013)
+    --------------------------------------------------------
+    l_first_approver_nid := NULL;
+    l_group_nid          := NULL;
+ 
+    FOR r IN (
+        SELECT wu.name, wu.display_name
+        FROM   wf_user_roles ur,
+               wf_users wu
+        WHERE  ur.role_name = p_forward_to_role
+        AND    ur.partition_id NOT IN (9,8,7,6,4)
+        AND    wu.name = ur.user_name
+        AND    wu.status = 'ACTIVE'
+        ORDER BY wu.display_name
+    )
+    LOOP
+        l_nid := WF_NOTIFICATION.SEND(
+                     role     => r.name,
+                     msg_type => 'HRSSA',
+                     msg_name => 'HR_EMBED_RN_NTF_APPR_MSG'
+                 );
+ 
+        IF l_first_approver_nid IS NULL THEN
+            l_first_approver_nid := l_nid;
+            l_group_nid          := l_nid;
+        END IF;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'CREATOR_PERSON_DISPLAY_NAME', p_display_name);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRNUMBER(l_nid, 'TRANSACTION_ID', p_transaction_id);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FORWARD_TO_USERNAME', p_forward_to_role);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        BEGIN
+            WF_NOTIFICATION.SETATTRTEXT(l_nid, 'FROM_ROLE', p_username);
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+ 
+        UPDATE wf_notifications
+        SET    group_id           = l_group_nid,
+               callback           = 'WF_ENGINE.CB',
+               context            = l_context_appr,
+               original_recipient = r.name,
+               from_user          = p_display_name,
+               to_user            = r.display_name,
+               from_role          = p_username,
+               item_key           = p_item_key,
+               due_date           = SYSDATE + 365,
+               end_date           = NULL,
+               status             = 'OPEN'
+        WHERE  notification_id = l_nid;
+ 
+    END LOOP;
+ 
+    --------------------------------------------------------
+    -- 3. Activity Status population
+    --------------------------------------------------------
+    BEGIN
+        DELETE FROM wf_item_activity_statuses WHERE item_key = p_item_key;
+ 
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 43533,  'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 56);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176916, 'COMPLETE',  'EQ',                 NULL,                    NULL,              SYSDATE, SYSDATE, 23);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176954, 'NOTIFIED',  NULL,                 l_forward_to_role_local, l_group_nid,       SYSDATE, SYSDATE, 29);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176968, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 27);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176971, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 21);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 176980, 'COMPLETE',  NULL,                 l_username,              l_notification_id, SYSDATE, SYSDATE, 25);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180783, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 20);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180787, 'COMPLETE',  'APPROVAL',           NULL,                    NULL,              SYSDATE, SYSDATE, 18);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180791, 'COMPLETE',  'N',                  NULL,                    NULL,              SYSDATE, SYSDATE, 16);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180796, 'COMPLETE',  'Y',                  NULL,                    NULL,              SYSDATE, SYSDATE, 14);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180798, 'COMPLETE',  'F',                  NULL,                    NULL,              SYSDATE, SYSDATE, 12);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 180800, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 10);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183170, 'COMPLETE',  'RESUBMIT',           NULL,                    NULL,              SYSDATE, SYSDATE, 59);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183172, 'COMPLETE',  'HR_NEXT',            NULL,                    NULL,              SYSDATE, SYSDATE, 66);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183176, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE,  9);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183177, 'COMPLETE',  'HR_ADD_CONTACTS',    NULL,                    NULL,              SYSDATE, SYSDATE, 63);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183180, 'ACTIVE',    NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 69);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183184, 'COMPLETE',  'SUCCESS',            NULL,                    NULL,              SYSDATE, SYSDATE, 61);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183188, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 57);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183740, 'NOTIFIED',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 32);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183748, 'COMPLETE',  'Y',                  NULL,                    NULL,              SYSDATE, SYSDATE,  2);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183756, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE,  7);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183764, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE,  4);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183768, 'COMPLETE',  'HR_NEXT',            NULL,                    NULL,              SYSDATE, SYSDATE, 74);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183776, 'COMPLETE',  'NEXT',               NULL,                    NULL,              SYSDATE, SYSDATE, 77);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183778, 'COMPLETE',  'HR_ADD_UPD_CONTACT', NULL,                    NULL,              SYSDATE, SYSDATE, 72);
+        INSERT INTO wf_item_activity_statuses (ITEM_TYPE, ITEM_KEY, PROCESS_ACTIVITY, ACTIVITY_STATUS, ACTIVITY_RESULT_CODE, ASSIGNED_USER, NOTIFICATION_ID, BEGIN_DATE, END_DATE, EXECUTION_TIME) VALUES ('HRSSA', p_item_key, 183788, 'COMPLETE',  NULL,                 NULL,                    NULL,              SYSDATE, SYSDATE, 70);
+ 
+        COMMIT;
+    END;
+ 
+    COMMIT;
+ 
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        RAISE;
+END EventRegistrationNotif;
+ 
+ 
+/* =========================================================================
+   PART 3 - EventRegistration BODY (paste AFTER EventRegistrationNotif)
+   ========================================================================= */
+ 
+PROCEDURE EventRegistration (
+    p_emp_num            IN  VARCHAR2 DEFAULT NULL,
+    p_email              IN  VARCHAR2 DEFAULT NULL,
+    p_username           IN  VARCHAR2 DEFAULT NULL,
+    x_return_status      OUT VARCHAR2,
+    x_msg_data           OUT VARCHAR2,
+    p_recordset          OUT SYS_REFCURSOR,
+    p_event_title        IN  VARCHAR2,
+    p_event_start_date   IN  DATE,
+    p_event_end_date     IN  DATE,
+    p_location           IN  VARCHAR2 DEFAULT NULL,
+    p_country_region     IN  VARCHAR2 DEFAULT NULL,
+    p_country            IN  VARCHAR2 DEFAULT NULL,
+    p_visa_status        IN  VARCHAR2 DEFAULT NULL,
+    p_passport_valid_6m  IN  VARCHAR2 DEFAULT NULL,
+    p_organizer_sponsor  IN  VARCHAR2 DEFAULT NULL,
+    p_event_type         IN  VARCHAR2 DEFAULT NULL,
+    p_dev_plan_flag      IN  VARCHAR2 DEFAULT NULL,
+    p_justification      IN  VARCHAR2 DEFAULT NULL,
+    p_msg                IN  VARCHAR2 DEFAULT NULL
+)
+IS
+    l_person_id         NUMBER;
+    l_assignment_id     NUMBER;
+    l_business_group_id NUMBER;
+    l_org_id            NUMBER;
+    l_transaction_id    NUMBER;
+    l_item_key          VARCHAR2(200);
+    l_step_id           NUMBER;
+    l_activity_id       NUMBER := 183768;
+    l_notification_id   NUMBER;
+    l_username          VARCHAR2(100);
+    l_user_id           NUMBER;
+    l_resp_id           NUMBER;
+    l_resp_appl_id      NUMBER;
+    l_display_name      VARCHAR2(240);
+    l_localization_code VARCHAR2(10);
+    l_forward_to_role   VARCHAR2(320) := 'PQH_ROLE:19013';   -- single level
+    l_event_days        NUMBER;
+ 
+    PROCEDURE insert_value (
+        p_name     IN VARCHAR2,
+        p_datatype IN VARCHAR2,
+        p_varchar2 IN VARCHAR2 DEFAULT NULL,
+        p_number   IN NUMBER   DEFAULT NULL,
+        p_date     IN DATE     DEFAULT NULL
+    ) IS
+    BEGIN
+        INSERT INTO hr_api_transaction_values (
+            transaction_value_id, transaction_step_id, datatype, name,
+            varchar2_value, number_value, date_value,
+            original_varchar2_value, original_number_value, original_date_value,
+            created_by, creation_date, last_update_date, last_updated_by, last_update_login
+        )
+        VALUES (
+            hr_api_transaction_values_s.NEXTVAL, l_step_id, p_datatype, p_name,
+            p_varchar2, p_number, p_date,
+            p_varchar2, p_number, p_date,
+            l_user_id, SYSDATE, SYSDATE, l_user_id, fnd_global.login_id
+        );
+    END insert_value;
+ 
+    PROCEDURE set_attr (p_attr_name IN VARCHAR2, p_attr_value IN VARCHAR2) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr;
+ 
+    PROCEDURE set_attr_num (p_attr_name IN VARCHAR2, p_attr_value IN NUMBER) IS
+    BEGIN
+        WF_ENGINE.SETITEMATTRNUMBER('HRSSA', l_item_key, p_attr_name, p_attr_value);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END set_attr_num;
+ 
+BEGIN
+    x_return_status := 'E';
+    x_msg_data      := NULL;
+ 
+    ------------------------------------------------------------
+    -- 0. Mandatory-field validation
+    ------------------------------------------------------------
+    IF p_event_title IS NULL THEN
+        x_msg_data := 'Event Title is mandatory';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+        RETURN;
+    END IF;
+ 
+    IF p_event_start_date IS NULL OR p_event_end_date IS NULL THEN
+        x_msg_data := 'Event Start Date and End Date are mandatory';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+        RETURN;
+    END IF;
+ 
+    -- Event Days = end - start + 1 (inclusive)
+    l_event_days := (TRUNC(p_event_end_date) - TRUNC(p_event_start_date)) + 1;
+    IF l_event_days < 1 THEN l_event_days := 1; END IF;
+ 
+    ------------------------------------------------------------
+    -- 1. Resolve Username
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_name
+        INTO   l_username
+        FROM (
+            SELECT fu.user_name, 1 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NOT NULL AND fu.user_name = p_username
+            UNION ALL
+            SELECT fu.user_name, 2 AS priority
+            FROM   fnd_user fu JOIN per_all_people_f papf ON fu.employee_id = papf.person_id
+            WHERE  p_username IS NULL AND p_emp_num IS NOT NULL
+            AND    papf.employee_number = p_emp_num
+            AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+            UNION ALL
+            SELECT fu.user_name, 3 AS priority
+            FROM   fnd_user fu
+            WHERE  p_username IS NULL AND p_emp_num IS NULL AND p_email IS NOT NULL
+            AND    UPPER(fu.email_address) = UPPER(p_email)
+        )
+        ORDER BY priority
+        FETCH FIRST 1 ROW ONLY;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN l_username := 'SYSADMIN';
+    END;
+ 
+    IF l_username IS NULL THEN l_username := 'SYSADMIN'; END IF;
+ 
+    ------------------------------------------------------------
+    -- 2. Employee Details
+    ------------------------------------------------------------
+    BEGIN
+        SELECT papf.person_id, papf.business_group_id,
+               paaf.assignment_id, paaf.organization_id
+        INTO   l_person_id, l_business_group_id, l_assignment_id, l_org_id
+        FROM   per_all_people_f papf, per_all_assignments_f paaf
+        WHERE  papf.person_id = paaf.person_id
+        AND    papf.employee_number = p_emp_num
+        AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+        AND    SYSDATE BETWEEN paaf.effective_start_date AND paaf.effective_end_date
+        AND    paaf.primary_flag = 'Y' AND paaf.assignment_type = 'E';
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'Employee not found for emp_num: ' || p_emp_num;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 3. Display Name
+    ------------------------------------------------------------
+    BEGIN
+        SELECT full_name INTO l_display_name
+        FROM   per_all_people_f
+        WHERE  person_id = l_person_id
+        AND    SYSDATE BETWEEN effective_start_date AND effective_end_date;
+    EXCEPTION WHEN OTHERS THEN l_display_name := l_username;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 4. Localization Code
+    ------------------------------------------------------------
+    BEGIN
+        SELECT NVL(legislation_code, 'US') INTO l_localization_code
+        FROM   per_business_groups WHERE business_group_id = l_business_group_id;
+    EXCEPTION WHEN OTHERS THEN l_localization_code := 'US';
+    END;
+ 
+    ------------------------------------------------------------
+    -- 5. FND User ID
+    ------------------------------------------------------------
+    BEGIN
+        SELECT user_id INTO l_user_id
+        FROM   fnd_user WHERE user_name = l_username AND ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_msg_data := 'FND User not found: ' || l_username;
+            OPEN p_recordset FOR
+                SELECT NULL AS transaction_id, NULL AS item_key,
+                       NULL AS notification_id, 'ERROR' AS status,
+                       x_msg_data AS message FROM DUAL;
+            RETURN;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 6. HRMS Responsibility
+    ------------------------------------------------------------
+    BEGIN
+        SELECT fr.responsibility_id, fr.application_id
+        INTO   l_resp_id, l_resp_appl_id
+        FROM   fnd_user_resp_groups_direct furg, fnd_responsibility fr
+        WHERE  furg.user_id = l_user_id
+        AND    furg.responsibility_id = fr.responsibility_id
+        AND    furg.responsibility_application_id = fr.application_id
+        AND    fr.application_id = 800
+        AND    SYSDATE BETWEEN NVL(furg.start_date, SYSDATE-1) AND NVL(furg.end_date, SYSDATE+1)
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            BEGIN
+                SELECT responsibility_id, application_id
+                INTO   l_resp_id, l_resp_appl_id
+                FROM   fnd_responsibility WHERE application_id = 800 AND ROWNUM = 1;
+            EXCEPTION WHEN OTHERS THEN
+                l_resp_id := 20003; l_resp_appl_id := 800;
+            END;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 7. Init FND + Org Context
+    ------------------------------------------------------------
+    fnd_global.apps_initialize(l_user_id, l_resp_id, l_resp_appl_id);
+    BEGIN
+        DBMS_APPLICATION_INFO.set_client_info(l_org_id);
+        MO_GLOBAL.set_policy_context('S', l_org_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    ------------------------------------------------------------
+    -- 8. Item Key
+    ------------------------------------------------------------
+    SELECT HR_WORKFLOW_ITEM_KEY_S.NEXTVAL INTO l_item_key FROM DUAL;
+ 
+    ------------------------------------------------------------
+    -- 9. Transaction header
+    ------------------------------------------------------------
+    SELECT hr_api_transactions_s.NEXTVAL INTO l_transaction_id FROM dual;
+ 
+    INSERT INTO hr_api_transactions (
+        transaction_id, item_key, TRANSACTION_PRIVILEGE, process_name, status,
+        creator_person_id, creation_date, item_type, SECTION_DISPLAY_NAME,
+        FUNCTION_ID, TRANSACTION_REF_TABLE, TRANSACTION_REF_ID, TRANSACTION_TYPE,
+        ASSIGNMENT_ID, API_ADDTNL_INFO, SELECTED_PERSON_ID, TRANSACTION_EFFECTIVE_DATE
+    )
+    VALUES (
+        l_transaction_id, l_item_key, 'PRIVATE', 'HR_PERSONAL_INFO_JSP_PRC', 'Y',
+        l_person_id, SYSDATE, 'HRSSA', 'Event Registration',
+        1003065, 'HR_API_TRANSACTIONS', l_transaction_id, 'WF',
+        l_assignment_id, 'EVENT_REG_NEW', l_person_id, SYSDATE
+    );
+ 
+    ------------------------------------------------------------
+    -- 10. Transaction Step
+    ------------------------------------------------------------
+    INSERT INTO hr_api_transaction_steps (
+        transaction_step_id, transaction_id, api_name, processing_order,
+        item_type, item_key, activity_id, creator_person_id, OBJECT_VERSION_NUMBER
+    )
+    VALUES (
+        hr_api_transaction_steps_s.NEXTVAL, l_transaction_id,
+        'HR_PROCESS_EVENT_REG_SS.PROCESS_API', 3,
+        'HRSSA', l_item_key, l_activity_id, l_person_id, '1'
+    )
+    RETURNING transaction_step_id INTO l_step_id;
+ 
+    ------------------------------------------------------------
+    -- 11. Transaction Values (event form fields)
+    ------------------------------------------------------------
+    insert_value('P_ACTION', 'VARCHAR2', 'INSERT', NULL, NULL);
+ 
+    insert_value('P_PERSON_ID',         'NUMBER',   NULL, l_person_id,         NULL);
+    insert_value('P_BUSINESS_GROUP_ID', 'NUMBER',   NULL, l_business_group_id, NULL);
+    insert_value('P_ASSIGNMENT_ID',     'NUMBER',   NULL, l_assignment_id,     NULL);
+    insert_value('P_ITEM_KEY',          'VARCHAR2', l_item_key, NULL,          NULL);
+    insert_value('P_ITEM_TYPE',         'VARCHAR2', 'HRSSA',    NULL,          NULL);
+ 
+    insert_value('P_CONTACT_OPERATION',    'VARCHAR2', 'EVENT_REG_NEW',   NULL, NULL);
+    insert_value('P_PROCESS_SECTION_NAME', 'VARCHAR2', 'CREATE_EVENT',    NULL, NULL);
+    insert_value('P_REVIEW_PROC_CALL',     'VARCHAR2', 'HrEventReg',      NULL, NULL);
+ 
+    -- ===== Event Registration fields =====
+    insert_value('P_EVENT_TITLE',         'VARCHAR2', p_event_title,        NULL, NULL);
+    insert_value('P_EVENT_START_DATE',    'DATE',     NULL, NULL,           p_event_start_date);
+    insert_value('P_EVENT_END_DATE',      'DATE',     NULL, NULL,           p_event_end_date);
+    insert_value('P_EVENT_DAYS',          'NUMBER',   NULL, l_event_days,    NULL);
+    insert_value('P_LOCATION',            'VARCHAR2', p_location,           NULL, NULL);
+    insert_value('P_COUNTRY_REGION',      'VARCHAR2', p_country_region,     NULL, NULL);
+    insert_value('P_COUNTRY',             'VARCHAR2', p_country,            NULL, NULL);
+    insert_value('P_VISA_STATUS',         'VARCHAR2', p_visa_status,        NULL, NULL);
+    insert_value('P_PASSPORT_VALID_6M',   'VARCHAR2', p_passport_valid_6m,  NULL, NULL);
+    insert_value('P_ORGANIZER_SPONSOR',   'VARCHAR2', p_organizer_sponsor,  NULL, NULL);
+    insert_value('P_EVENT_TYPE',          'VARCHAR2', p_event_type,         NULL, NULL);
+    insert_value('P_DEV_PLAN_FLAG',       'VARCHAR2', p_dev_plan_flag,      NULL, NULL);
+    insert_value('P_JUSTIFICATION',       'VARCHAR2', p_justification,      NULL, NULL);
+    insert_value('P_DECLARATION_MSG',     'VARCHAR2', p_msg,                NULL, NULL);
+ 
+    insert_value('P_WORKFLOW_TYPE',   'VARCHAR2', 'Event Registration', NULL, NULL);
+    insert_value('P_LOGIN_PERSON_ID', 'NUMBER',   NULL, l_person_id,   NULL);
+    insert_value('P_ACTIVITY_ID',     'NUMBER',   NULL, l_activity_id, NULL);
+    insert_value('P_REVIEW_ACTID',    'NUMBER',   NULL, l_activity_id, NULL);
+ 
+    ------------------------------------------------------------
+    -- 12. Create Workflow Process
+    ------------------------------------------------------------
+    WF_ENGINE.CREATEPROCESS('HRSSA', l_item_key, 'HR_PERSONAL_INFO_JSP_PRC');
+ 
+    ------------------------------------------------------------
+    -- 13. Workflow Attributes
+    ------------------------------------------------------------
+    set_attr('APPROVAL_CREATOR_DISPLAY_NAME',   l_display_name);
+    set_attr('APPROVAL_CREATOR_USERNAME',       l_username);
+    set_attr('APPROVAL_GENERIC_URL',
+        'JSP:/OA_HTML/OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&NtfId=-&#NID-' ||
+        '&retainAM=Y&OAFunc=HR_PERINFO_SS');
+    set_attr('COMMON_ATTRIBUTE_FOR_MESSAGES',   'OA.jsp');
+    set_attr('IMG_VIEW_ACTION',                 '/OA_HTML/');
+    set_attr('OTA_SKIP_REVIEW_PAGE',            'NO');
+    set_attr('USER_NAME',                       l_username);
+    set_attr('CREATOR_PERSON_USERNAME',         l_username);
+    set_attr('CURRENT_PERSON_USERNAME',         l_username);
+    set_attr('CREATOR_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('CURRENT_PERSON_DISPLAY_NAME',     l_display_name);
+    set_attr('FORWARD_FROM_USERNAME',           l_username);
+    set_attr('FORWARD_FROM_DISPLAY_NAME',       l_display_name);
+    set_attr('FORWARD_TO_USERNAME',             'PQH_ROLE:19013');
+    set_attr('FORWARD_TO_DISPLAY_NAME',         'HRG Roles');
+    set_attr('FORWARD_TO_USER',                 'to HRG Roles');
+    set_attr('HR_AME_APP_ID_ATTR',              '800');
+    set_attr('HR_AME_TRAN_TYPE_ATTR',           'SSHRMS');
+    set_attr('HR_RUNTIME_APPROVAL_REQ_FLAG',    'YES_DYNAMIC');
+    set_attr('HR_APPROVAL_PRC_VERSION',         'V5');
+    set_attr('HR_APR_NAME_ATTR',                'PQH_ROLE:19013');
+    set_attr('HR_APPR_LIST_CLEAR_ON_REJECT',    'Y');
+    set_attr('HR_APPR_NTF_ON_REJ_REQD',         'N');
+    set_attr('HR_BLOCK_ATTR',                   'Y');
+    set_attr('ON_SUBMIT_NTF_MSG_ATTR',          'HR_EMBED_NTF_ONSUBMIT_FWD_MSG1');
+    set_attr('ON_APPROVAL_NTF_MSG_ATTR',        'HR_NOTIFY_ONAPPR_FWD_MSG1');
+    set_attr('FYI_NTF_DETAILS',                 'Y');
+    set_attr('HR_REVIEW_TEMPLATE_RN_ATTR',      'HR_REVIEWRN_NTF');
+    set_attr('PROCESS_NAME',                    'HR_PERSONAL_INFO_JSP_PRC');
+    set_attr('PROCESS_DISPLAY_NAME',            'Personal Information - Event Registration');
+    set_attr('PROCESS_ORDER_STRING',
+        '%183177%1%183172%2%183768%3%183776%4%183764%5%');
+    set_attr_num('HR_FIRST_ACTIVITY_ID',        183177);
+    set_attr('HR_TRANS_PROCESS_DISPLAY_NAME',
+        'plsql:hr_workflow_ss.getProcessDisplayName/&#NID');
+    set_attr('PRC_MULTIPLE_FOR_APPROVALS',      'IGNORE');
+    set_attr('PERFORMER',                       'SYSADMIN');
+    set_attr('ENROLL_IN_CLASS_APPROVAL_MODE',   'SELF_BOOKING');
+    set_attr('HR_OAF_NAVIGATION_ATTR',          'Y');
+    set_attr('HR_OAF_EDIT_URL_ATTR',            'PQH_SS_EFFDATE');
+    set_attr('HR_OAF_RFC_URL_ATTR',
+        'JSP:/OA_HTML/OA.jsp?page=/oracle/apps/pqh/selfservice' ||
+        '/workflow/webui/ReturnForCorrPG&retainAM=Y&NtfId=-&#NID-');
+    set_attr('HR_GENERIC_URL_REDIRECT',
+        'OA.jsp?akRegionCode=HR_REVIEW_TOP_SS' ||
+        '&akRegionApplicationId=800&OAFunc=HR_PERINFO_SS');
+    set_attr('HR_PERZ_FUNCTION_NAME_ATTR',      'HR_PERINFO_SS');
+    set_attr('HR_QUICK_FUNCTION',               'No');
+    set_attr('HR_VIEW_PENDING',                 'N');
+    set_attr('HR_EDA_MODE',                     'N');
+    set_attr('HR_PERZ_LOCALIZATION_CODE_ATTR',  'KW');
+    set_attr('HR_PERZ_ORGANIZATION_ID_ATTR',    '21');
+    set_attr('HR_SECTION_DISPLAY_NAME',         'Event Registration');
+    set_attr('HR_REVIEW_HEADER_STYLE',          'PER_HEADER');
+    set_attr('HR_PERINFO_PROCESS_SECTION',      'CONTACTS');
+    set_attr('HR_PERINFO_ACTION_TYPE',          'ADD_OR_UPDATE');
+    set_attr('HR_SELECTED_PERSON_TYPE_ATTR',    'E');
+    set_attr('TRANSACTION_PRIVILEGE',           'PRIVATE');
+    set_attr('HR_RESTRICT_EDIT_ATTR',           'N');
+    set_attr('HR_RESTRICT_RFC_ATTR',            'N');
+    set_attr('HR_CUSTOM_RETURN_FOR_CORR',       'N');
+    set_attr('HR_TERM_SUP_FLAG',                'N');
+    set_attr('SAVE_ATTACHMENT',                 'Y');
+    set_attr('SAVE_FOR_LATER',                  'N');
+    set_attr('HR_SALARY_BASIS_CHANGE_TOKEN',    'Salary Basis Change');
+    set_attr('HR_CCMGR_COST_CENTER_LIST',
+        'plsqlclob:hr_ccmgr_ss.get_noaccess_list/&CURRENT_PERSON_ID');
+    set_attr('HR_DEPT_EMAIL',                   'TEC2579KQ');
+    set_attr('TRAN_SUBMIT',                     'Y');
+    set_attr('P_CALLED_FROM',                   'HR_PERINFO_SS');
+    set_attr('P_EFFECTIVE_DATE',                TO_CHAR(SYSDATE, 'YYYY-MM-DD'));
+    set_attr('P_ASSIGNMENT_ID',                 TO_CHAR(l_assignment_id));
+    set_attr('HR_NTF_ATTACHMENTS_ATTR',
+        'FND:entity=PQH_SS_ATTACHMENT&pk1name=TransactionId&pk1value='
+        || TO_CHAR(l_transaction_id));
+    set_attr('HR_ADDITIONAL_JSP_PARAMS_ATTR',
+        '&pPersonId=' || TO_CHAR(l_person_id) ||
+        '&pProcessName=HR_PERSONAL_INFO_JSP_PRC' ||
+        '&pItemType=HRSSA&pCalledFrom=HR_PERINFO_SS&pEffectiveDate=');
+ 
+    set_attr_num('TRANSACTION_ID',        l_transaction_id);
+    set_attr_num('CURRENT_PERSON_ID',     l_person_id);
+    set_attr_num('CURRENT_ASSIGNMENT_ID', l_assignment_id);
+ 
+    set_attr('HR_APR_ORIG_SYSTEM_ATTR',   'PQH_ROLE');
+    set_attr('HR_APR_ITEM_CLASS_ATTR',    'header');
+    set_attr_num('HR_APR_ITEM_ID_ATTR',   l_transaction_id);
+    set_attr('HR_APR_AUTHORITY_ATTR',     'Y');
+    set_attr('HR_APR_CATEGORY_ATTR',      'A');
+    set_attr('HR_APR_DISPLAY_NAME_ATTR',  'HRG Roles');
+    set_attr('HR_APR_SOURCE_ATTR',        '11032');
+    set_attr('HR_APR_API_INSERTION_ATTR', 'N');
+ 
+    set_attr('FORWARD_TO_ORIG_SYS_ATTR',    'PQH_ROLE');
+    set_attr('FORWARD_TO_ITEM_CLASS_ATTR',  'header');
+    set_attr_num('FORWARD_TO_ITEM_ID_ATTR', l_transaction_id);
+    set_attr('FORWARD_FROM_ORIG_SYS_ATTR',  'PER');
+ 
+    set_attr('HR_NEW_TRANSACTION', 'TIMEOUT ^ APPROVETWICE ^ HR_TRANS_MONITOR');
+    set_attr('HR_PARALLEL_ATTR',         'SERIAL');
+    set_attr_num('HR_AME_APP_ID_ATTR',   800);
+ 
+    BEGIN
+        WF_ENGINE.SETITEMATTRTEXT('HRSSA', l_item_key, '.MAIL_QUERY', NULL);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+ 
+    COMMIT;
+ 
+    ------------------------------------------------------------
+    -- 14. Start Workflow
+    ------------------------------------------------------------
+    WF_ENGINE.STARTPROCESS('HRSSA', l_item_key);
+ 
+    ------------------------------------------------------------
+    -- 15. Notification (single level - PQH_ROLE:19013)
+    ------------------------------------------------------------
+    EventRegistrationNotif(
+        p_item_key        => l_item_key,
+        p_username        => l_username,
+        p_display_name    => l_display_name,
+        p_forward_to_role => l_forward_to_role,
+        p_transaction_id  => l_transaction_id,
+        x_first_notif_id  => l_notification_id
+    );
+ 
+    ------------------------------------------------------------
+    -- 16. Return
+    ------------------------------------------------------------
+    OPEN p_recordset FOR
+        SELECT l_transaction_id  AS transaction_id,
+               l_item_key        AS item_key,
+               l_notification_id AS notification_id,
+               'SUCCESS'         AS status,
+               'Event registration request submitted successfully' AS message
+        FROM DUAL;
+ 
+    x_return_status := 'S';
+    x_msg_data      := 'SUCCESS';
+ 
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        x_msg_data      := SQLERRM;
+        x_return_status := 'E';
+        OPEN p_recordset FOR
+            SELECT NULL AS transaction_id, NULL AS item_key,
+                   NULL AS notification_id, 'ERROR' AS status,
+                   x_msg_data AS message FROM DUAL;
+END EventRegistration;
+
+
+ 
+
+END XXOOREDO_PEOPLE_APPS_EXT;
