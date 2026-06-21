@@ -289,6 +289,7 @@ create or replace PACKAGE XXOOREDO_PEOPLE_APPS_UTIL AS
     ========================================================================= */
     PROCEDURE GetLeaveTypes
     (
+      p_business_group_name IN VARCHAR2 DEFAULT NULL,
       x_return_status    OUT VARCHAR2,
       x_msg_data         OUT VARCHAR2,
       p_recordset        OUT SYS_REFCURSOR
@@ -490,6 +491,7 @@ create or replace PACKAGE XXOOREDO_PEOPLE_APPS_UTIL AS
     p_apartment         IN VARCHAR2 DEFAULT NULL,
     p_mobile_number     IN VARCHAR2 DEFAULT NULL,
     p_phone_extension   IN VARCHAR2 DEFAULT NULL,
+    p_primary_flag      IN VARCHAR2,
     p_document_id      IN  NUMBER,
     x_return_status     OUT VARCHAR2,
     x_msg_data          OUT VARCHAR2,
@@ -526,6 +528,7 @@ create or replace PACKAGE XXOOREDO_PEOPLE_APPS_UTIL AS
     p_apartment         IN  VARCHAR2 DEFAULT NULL,
     p_mobile_number     IN  VARCHAR2 DEFAULT NULL,
     p_phone_extension   IN  VARCHAR2 DEFAULT NULL,
+    p_primary_flag      IN VARCHAR2,
     p_document_id      IN  NUMBER,
     x_return_status     OUT VARCHAR2,
     x_msg_data          OUT VARCHAR2,

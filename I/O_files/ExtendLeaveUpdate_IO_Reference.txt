@@ -1,0 +1,149 @@
+=========================================================================
+ XXOOREDO_PEOPLE_APPS_EXT.ExtendLeaveUpdate
+ INPUT / OUTPUT REFERENCE
+ Author : Md Sohail Ali
+=========================================================================
+
+PURPOSE : Extends an existing leave request. Instead of creating a new
+          absence record, it UPDATES the existing record (matched by
+          p_request_id = absence_attendance_id) with new dates, recalculated
+          days, and comments. Then it creates an HRSSA transaction, starts
+          the workflow, and notifies the manager for approval.
+
+
+=========================================================================
+ INPUT PARAMETERS
+=========================================================================
+ p_emp_num            VARCHAR2  Employee number               e.g. '2280'
+ p_email              VARCHAR2  (optional, can be NULL)
+ p_username           VARCHAR2  (optional, can be NULL)
+ p_business_group_id  NUMBER    Business group                e.g. 21
+ p_absence_type_id    NUMBER    Leave type id                 e.g. 50 (Annual)
+ p_start_date         DATE      New start date                e.g. 01-APR-2026
+ p_end_date           DATE      New (extended) end date       e.g. 10-APR-2026
+ p_comments           VARCHAR2  Reason / note
+ p_document_id        NUMBER    (optional, can be NULL)
+ p_request_id         NUMBER    Existing absence_attendance_id to extend
+                                                              e.g. 6373331
+ x_return_status      OUT       'S' = success, 'E' = error
+ x_msg_data           OUT       Message text
+ p_recordset          OUT       REF CURSOR (returns the updated record id)
+
+
+=========================================================================
+ EXAMPLE - SAMPLE CALL
+=========================================================================
+ Scenario: Employee 2280 already has Annual Leave
+           01-APR-2026 to 03-APR-2026 (3 days), id = 6373331.
+           We extend the end date to 10-APR-2026.
+
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+DECLARE
+  l_status VARCHAR2(1); l_msg VARCHAR2(4000); l_rs SYS_REFCURSOR;
+BEGIN
+  XXOOREDO_PEOPLE_APPS_EXT.ExtendLeaveUpdate(
+     p_emp_num           => '2280',
+     p_email             => NULL,
+     p_username          => NULL,
+     p_business_group_id => 21,
+     p_absence_type_id   => 50,
+     p_start_date        => TO_DATE('01-APR-2026','DD-MON-YYYY'),
+     p_end_date          => TO_DATE('10-APR-2026','DD-MON-YYYY'),
+     p_comments          => 'Extending annual leave end date',
+     p_document_id       => NULL,
+     p_request_id        => 6373331,
+     x_return_status     => l_status,
+     x_msg_data          => l_msg,
+     p_recordset         => l_rs);
+  DBMS_OUTPUT.PUT_LINE('Status: '||l_status||' / '||l_msg);
+END;
+/
+
+
+=========================================================================
+ OUTPUT - SUCCESS
+=========================================================================
+ x_return_status : S
+ x_msg_data      : Leave Request ID: 6373331
+
+ p_recordset (one row):
+   ABSENCE_ATTENDANCE_ID = 6373331
+
+ DBMS_OUTPUT:
+   ==============================================
+   SUCCESS: Leave Extended, Transaction, Workflow & Notification Created
+   Leave Request ID: 6373331
+   Transaction ID  : 7077245
+   Notification ID : 24099203
+   Recipient Role  : SMA867EB
+   Item Key        : 852933
+   ==============================================
+   Status: S / Leave Request ID: 6373331
+
+
+=========================================================================
+ BEFORE vs AFTER  (the leave record itself)
+=========================================================================
+ COLUMN                  BEFORE          AFTER
+ -----------------------------------------------------------------
+ DATE_START              01-APR-26       01-APR-26
+ DATE_END                03-APR-26       10-APR-26     <-- extended
+ ABSENCE_DAYS            3               8             <-- recalculated
+ OBJECT_VERSION_NUMBER   1               2             <-- bumped
+ COMMENTS                (old)           Extending annual leave end date
+
+ Note: ABSENCE_DAYS counts working days only (weekends Sat/Sun excluded).
+       01,02,03,06,07,08,09,10 Apr = 8 working days.
+
+
+=========================================================================
+ VERIFICATION QUERY (run after the call)
+=========================================================================
+SELECT absence_attendance_id, date_start, date_end, absence_days,
+       object_version_number, comments
+FROM   per_absence_attendances
+WHERE  absence_attendance_id = 6373331;
+
+
+=========================================================================
+ OUTPUT - ERROR (request_id not found)
+=========================================================================
+ If p_request_id does not exist:
+
+ x_return_status : E
+ x_msg_data      : Leave request not found for request_id: 12345
+
+ No record is changed.
+
+
+=========================================================================
+ OUTPUT - ERROR (overlap)
+=========================================================================
+ If the new dates overlap ANOTHER existing leave record (the record being
+ extended is excluded from this check):
+
+ x_return_status : E
+ x_msg_data      : Error: Absence overlaps with an existing leave record
+                   for this period.
+
+ No record is changed.
+
+
+=========================================================================
+ HOW TO FIND A VALID request_id FOR AN EMPLOYEE
+=========================================================================
+SELECT paa.absence_attendance_id,        -- use as p_request_id
+       paa.absence_attendance_type_id,    -- use as p_absence_type_id
+       paat.name,
+       paa.date_start,
+       paa.date_end,
+       paa.absence_days
+FROM   per_absence_attendances paa,
+       per_all_people_f papf,
+       per_absence_attendance_types paat
+WHERE  papf.person_id = paa.person_id
+AND    paa.absence_attendance_type_id = paat.absence_attendance_type_id
+AND    papf.employee_number = '2280'
+AND    SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+ORDER BY paa.date_start DESC;
+=========================================================================

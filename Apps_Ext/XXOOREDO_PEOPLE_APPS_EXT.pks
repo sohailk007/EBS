@@ -124,5 +124,22 @@ PROCEDURE UpdateDocumentRecord (
       p_justification      IN  VARCHAR2 DEFAULT NULL,
       p_msg                IN  VARCHAR2 DEFAULT NULL
   );
+  
+  
+  PROCEDURE ExtendLeaveUpdate (
+                        p_emp_num           IN VARCHAR2,
+                        p_email             IN VARCHAR2,
+                        p_username          IN VARCHAR2,
+                        p_business_group_id IN NUMBER,
+                        p_absence_type_id   IN NUMBER,
+                        p_start_date        IN DATE,
+                        p_end_date          IN DATE,
+                        p_comments          IN VARCHAR2,
+                        p_document_id       IN  NUMBER,
+                        p_request_id        IN  NUMBER,        -- EXTEND CHANGE: absence_attendance_id to update
+                        x_return_status     OUT VARCHAR2,
+                        x_msg_data          OUT VARCHAR2,
+                        p_recordset      OUT SYS_REFCURSOR
+                     );
 
 END XXOOREDO_PEOPLE_APPS_EXT;
