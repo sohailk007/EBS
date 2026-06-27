@@ -3648,6 +3648,544 @@ EXCEPTION
 END ExtendLeaveUpdate;
 
 
+/* =========================================================================
+   PROCEDURE Name : ExtendLeaveGetDetails
+   Description    : Returns a single leave record (by p_request_id =
+                    absence_attendance_id) so the Extend Leave screen can
+                    pre-fill before the end date is changed. Includes leave
+                    fields + current approval status.
+                    Author : Md Sohail Ali
+   ========================================================================= */
+
+PROCEDURE ExtendLeaveGetDetails (
+    p_emp_num        IN  VARCHAR2 DEFAULT NULL,
+    p_email          IN  VARCHAR2 DEFAULT NULL,
+    p_username       IN  VARCHAR2 DEFAULT NULL,
+    p_request_id     IN  NUMBER,
+    x_return_status  OUT VARCHAR2,
+    x_msg_data       OUT VARCHAR2,
+    p_recordset      OUT SYS_REFCURSOR
+) AS
+    l_person_id   NUMBER;
+    l_exists      NUMBER;
+BEGIN
+    x_return_status := 'S';
+    x_msg_data      := NULL;
+
+    ------------------------------------------------------------------
+    -- 1. Validate inputs
+    ------------------------------------------------------------------
+    IF p_request_id IS NULL THEN
+        x_return_status := 'E';
+        x_msg_data      := 'Please provide p_request_id (absence_attendance_id).';
+        RETURN;
+    END IF;
+
+    IF p_emp_num IS NULL AND p_email IS NULL AND p_username IS NULL THEN
+        x_return_status := 'E';
+        x_msg_data      := 'At least one of p_emp_num, p_email or p_username must be provided.';
+        RETURN;
+    END IF;
+
+    ------------------------------------------------------------------
+    -- 2. Resolve employee person_id
+    ------------------------------------------------------------------
+    BEGIN
+        SELECT papf.person_id
+        INTO   l_person_id
+        FROM   per_all_people_f papf,
+               fnd_user fu
+        WHERE  papf.person_id = fu.employee_id(+)
+        AND    TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date
+        AND    (   (p_emp_num  IS NOT NULL AND papf.employee_number = p_emp_num)
+                OR (p_email    IS NOT NULL AND UPPER(papf.email_address) = UPPER(p_email))
+                OR (p_username IS NOT NULL AND fu.user_name = p_username) )
+        AND    ROWNUM = 1;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            x_return_status := 'E';
+            x_msg_data      := 'Employee not found for the supplied identifier(s).';
+            RETURN;
+    END;
+
+    ------------------------------------------------------------------
+    -- 3. Validate the leave record exists for this employee
+    ------------------------------------------------------------------
+    SELECT COUNT(1)
+    INTO   l_exists
+    FROM   per_absence_attendances
+    WHERE  absence_attendance_id = p_request_id
+    AND    person_id = l_person_id;
+
+    IF l_exists = 0 THEN
+        x_return_status := 'E';
+        x_msg_data      := 'Leave request not found for request_id: ' || p_request_id;
+        RETURN;
+    END IF;
+
+    ------------------------------------------------------------------
+    -- 4. Return the single record (leave fields + approval status)
+    ------------------------------------------------------------------
+    OPEN p_recordset FOR
+        SELECT paa.absence_attendance_id        AS request_id,
+               papf.person_id                   AS employee_id,
+               papf.employee_number             AS employee_number,
+               papf.full_name                   AS employee_name,
+               paa.business_group_id            AS business_group_id,
+               paa.absence_attendance_type_id   AS absence_type_id,
+               paat.name                        AS leave_type,
+               paa.date_start                   AS date_start,
+               paa.date_end                     AS date_end,
+               paa.absence_days                 AS absence_days,
+               paa.comments                     AS comments,
+               paa.object_version_number        AS object_version_number,
+               -- Current approval status (from HRSSA transaction, if linked)
+               CASE
+                  WHEN hat.status = 'W'   THEN 'PENDING'
+                  WHEN hat.status = 'AC'  THEN 'APPROVED'
+                  WHEN hat.status = 'REJ' THEN 'REJECTED'
+                  WHEN hat.status IS NULL THEN 'NO_WORKFLOW'
+                  ELSE hat.status
+               END                              AS approval_status,
+               hat.transaction_id               AS transaction_id,
+               hat.item_key                     AS item_key
+        FROM   per_absence_attendances paa
+        JOIN   per_absence_attendance_types paat
+               ON paat.absence_attendance_type_id = paa.absence_attendance_type_id
+        LEFT JOIN per_all_people_f papf
+               ON papf.person_id = paa.person_id
+              AND TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date
+        LEFT JOIN hr_api_transactions hat
+               ON hat.transaction_ref_id = paa.absence_attendance_id
+              AND hat.transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
+        WHERE  paa.absence_attendance_id = p_request_id
+        AND    paa.person_id = l_person_id;
+
+    x_msg_data := 'Leave details retrieved successfully';
+
+EXCEPTION
+    WHEN OTHERS THEN
+        x_return_status := 'U';
+        x_msg_data      := 'Unexpected error in ExtendLeaveGetDetails: ' || SQLERRM;
+        IF p_recordset%ISOPEN THEN
+            CLOSE p_recordset;
+        END IF;
+END ExtendLeaveGetDetails;
+
+
+
+/* =========================================================================
+   PROCEDURE Name : ReturnForCorrectionLeaveUpdate
+   Description    : Return-for-Correction variant of ExtendLeaveUpdate.
+                    Structural copy of XXOOREDO_PEOPLE_APPS_EXT.ExtendLeaveUpdate
+                    (same parameters, same UPDATE of per_absence_attendances by
+                    p_request_id, same transaction / workflow / notification
+                    flow). The only divergences from the source are tagged
+                    -- RFC CHANGE and limited to the staged P_WORKFLOW_TYPE
+                    ('Return For Correction') and labelling.
+   Change History :
+   =========================================================================
+   Author              Version   Dated          Details/Revision
+   =========================================================================
+   Md Sohail Ali       1.0       25.Jun.2026    Initial Creation - copied
+                                                from ExtendLeaveUpdate
+   ========================================================================= */
+ 
+PROCEDURE ReturnForCorrectionLeaveUpdate (
+                        p_emp_num           IN VARCHAR2,
+                        p_email             IN VARCHAR2,
+                        p_username          IN VARCHAR2,
+                        p_business_group_id IN NUMBER,
+                        p_absence_type_id   IN NUMBER,
+                        p_start_date        IN DATE,
+                        p_end_date          IN DATE,
+                        p_comments          IN VARCHAR2,
+                        p_document_id       IN   NUMBER,
+                        p_request_id        IN   NUMBER,       -- RFC CHANGE
+                        x_return_status     OUT VARCHAR2,
+                        x_msg_data          OUT VARCHAR2,
+                        p_recordset      OUT SYS_REFCURSOR
+                     ) AS
+ 
+   ------------------------------------------------------------------------
+   -- Local Variables
+   ------------------------------------------------------------------------
+   l_person_id            NUMBER;
+   l_assignment_id        NUMBER;
+   l_ovn                  NUMBER;
+   l_full_name            VARCHAR2(240);
+ 
+   -- Dates and Calcs
+   l_trunc_start          DATE;
+   l_trunc_end            DATE;
+   l_absence_days         NUMBER;
+ 
+   -- Direct Insert Variables
+   l_new_id               NUMBER;
+   l_occurrence           NUMBER;
+ 
+   -- Manager Context
+   l_approver_person_id   NUMBER;
+   l_manager_role         VARCHAR2(100);
+   l_manager_full_name    VARCHAR2(240);
+ 
+   -- User Context
+   l_fnd_user_id          NUMBER;
+   l_fnd_user_name        VARCHAR2(100);
+   l_resp_id              NUMBER;
+   l_resp_appl_id         NUMBER;
+ 
+   -- Transaction API Variables
+   l_transaction_id       NUMBER;
+   l_transaction_step_id  NUMBER;
+ 
+   -- Workflow & Notification Variables
+   l_wf_item_type         VARCHAR2(8)   := 'HRSSA';
+   l_wf_process           VARCHAR2(30)  := 'HR_LOA_CREATE_JSP_PRC';
+   l_wf_item_key          VARCHAR2(240);
+   l_message_name         VARCHAR2(30)  := 'HR_NOTIFY_APPROVER_V4_MSG3';
+   l_nid                  NUMBER;
+ 
+   l_collision_count      NUMBER;
+ 
+   -- New Variables for Transaction Attributes
+   l_leave_type           VARCHAR2(240);
+   l_req_title            VARCHAR2(30);
+   l_req_first_name       VARCHAR2(150);
+   l_req_last_name        VARCHAR2(150);
+ 
+   -- Variables for ValidateLeave
+   l_val_status           VARCHAR2(100);
+   l_val_msg              VARCHAR2(4000);
+   l_val_recordset        SYS_REFCURSOR;
+ 
+BEGIN
+ 
+   ------------------------------------------------------------------------
+   -- Default SUCCESS
+   ------------------------------------------------------------------------
+   x_return_status := 'S';
+   x_msg_data      := NULL;
+ 
+   ------------------------------------------------------------------------
+   -- 2. Fetch Employee details for transaction logic
+   ------------------------------------------------------------------------
+   IF (p_emp_num IS NULL AND p_email IS NULL AND p_username IS NULL) THEN
+      x_msg_data := 'No identifier passed, using fallback logic';
+   END IF;
+ 
+   BEGIN
+      SELECT person_id, object_version_number, full_name
+      INTO l_person_id, l_ovn, l_full_name
+      FROM (
+            SELECT papf.person_id,
+                   papf.object_version_number,
+                   papf.full_name
+            FROM per_all_people_f papf,
+                 fnd_user fu
+            WHERE papf.person_id = fu.employee_id(+)
+            AND TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date
+            AND (
+                   papf.employee_number = p_emp_num
+                OR UPPER(papf.email_address) = UPPER(p_email)
+                OR fu.user_name = p_username
+                )
+           )
+      WHERE ROWNUM = 1;
+   EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+         x_msg_data := 'Employee not found - no action performed';
+         DBMS_OUTPUT.PUT_LINE('"Status":"SUCCESS","Message":"' || x_msg_data || '"');
+         RETURN;
+      WHEN OTHERS THEN
+         x_msg_data := 'Employee fetch issue: ' || SQLERRM;
+         DBMS_OUTPUT.PUT_LINE('"Status":"SUCCESS","Message":"' || x_msg_data || '"');
+         RETURN;
+   END;
+ 
+   ------------------------------------------------------------------------
+   -- Check for Overlapping Leave (EXTEND CHANGE: exclude the record being extended)
+   ------------------------------------------------------------------------
+   IF l_person_id IS NOT NULL THEN
+      SELECT COUNT(1)
+      INTO l_collision_count
+      FROM per_absence_attendances
+      WHERE person_id = l_person_id
+        AND absence_attendance_id <> p_request_id          -- RFC CHANGE
+        AND TRUNC(p_start_date) <= date_end
+        AND date_start           <= TRUNC(p_end_date);
+ 
+      IF l_collision_count > 0 THEN
+          x_return_status := 'E';
+          x_msg_data := 'Error: Absence overlaps with an existing leave record for this period.';
+          OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+          DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+          RETURN;
+      END IF;
+   END IF;
+ 
+   ------------------------------------------------------------------------
+   -- 2. Prepare Dates & Calculate Working Days
+   ------------------------------------------------------------------------
+   l_trunc_start := TRUNC(p_start_date);
+   l_trunc_end   := TRUNC(p_end_date);
+ 
+   IF l_trunc_start > l_trunc_end THEN
+      x_msg_data := 'Start Date cannot be greater than End Date';
+      DBMS_OUTPUT.PUT_LINE('"Status":"SUCCESS","Message":"' || x_msg_data || '"');
+      RETURN;
+   END IF;
+ 
+   DECLARE
+      l_d DATE := l_trunc_start;
+      l_c NUMBER := 0;
+   BEGIN
+      WHILE l_d <= l_trunc_end LOOP
+         IF TRIM(TO_CHAR(l_d,'DY','NLS_DATE_LANGUAGE=AMERICAN')) NOT IN ('SAT','SUN') THEN
+            l_c := l_c + 1;
+         END IF;
+         l_d := l_d + 1;
+      END LOOP;
+      l_absence_days := l_c;
+   END;
+ 
+   ------------------------------------------------------------------------
+   -- 3. Fetch Manager Context
+   ------------------------------------------------------------------------
+   BEGIN
+      SELECT a.supervisor_id, wr.name, p.full_name
+      INTO l_approver_person_id, l_manager_role, l_manager_full_name
+      FROM per_all_assignments_f a, per_all_people_f p, wf_roles wr
+      WHERE a.person_id = l_person_id
+      AND a.primary_flag = 'Y'
+      AND a.supervisor_id = p.person_id
+      AND p.person_id = wr.orig_system_id
+      AND wr.orig_system = 'PER'
+      AND l_trunc_start BETWEEN a.effective_start_date AND a.effective_end_date
+      AND ROWNUM = 1;
+   EXCEPTION
+      WHEN OTHERS THEN
+         l_approver_person_id := NULL;
+         l_manager_role := NULL;
+   END;
+ 
+   ------------------------------------------------------------------------
+   -- 4. User Context & Apps Initialize
+   ------------------------------------------------------------------------
+   BEGIN
+      SELECT user_id, user_name INTO l_fnd_user_id, l_fnd_user_name
+      FROM fnd_user WHERE employee_id = l_person_id AND ROWNUM = 1;
+   EXCEPTION
+      WHEN OTHERS THEN
+         l_fnd_user_id := fnd_global.user_id;
+         l_fnd_user_name := 'SYSTEM';
+   END;
+ 
+   BEGIN
+      SELECT responsibility_id, application_id INTO l_resp_id, l_resp_appl_id
+      FROM fnd_responsibility_vl
+      WHERE responsibility_key = 'EMPLOYEE_DIRECT_ACCESS_V4.0' AND ROWNUM = 1;
+   EXCEPTION
+      WHEN OTHERS THEN
+         l_resp_id := fnd_global.resp_id;
+         l_resp_appl_id := fnd_global.resp_appl_id;
+   END;
+ 
+   fnd_global.apps_initialize(l_fnd_user_id, l_resp_id, l_resp_appl_id);
+ 
+   ------------------------------------------------------------------------
+   -- 5. UPDATE existing Leave Record   (EXTEND CHANGE: was INSERT)
+   ------------------------------------------------------------------------
+   l_new_id := p_request_id;   -- RFC CHANGE: reuse existing id for downstream linking
+ 
+   UPDATE per_absence_attendances
+   SET    date_start            = l_trunc_start,
+          date_end              = l_trunc_end,
+          absence_days          = l_absence_days,
+          date_notification     = TRUNC(SYSDATE),
+          comments              = p_comments,
+          object_version_number = NVL(object_version_number,1) + 1,
+          last_updated_by       = fnd_global.user_id,
+          last_update_date      = SYSDATE,
+          last_update_login     = fnd_global.login_id
+   WHERE  absence_attendance_id = p_request_id;
+ 
+   IF SQL%ROWCOUNT = 0 THEN
+      x_return_status := 'E';
+      x_msg_data := 'Leave request not found for request_id: ' || p_request_id;
+      OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+      DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+      RETURN;
+   END IF;
+ 
+   ------------------------------------------------------------------------
+   -- 6. Create Transaction (Populates hr_api_transactions)
+   ------------------------------------------------------------------------
+   SELECT HR_WORKFLOW_ITEM_KEY_S.NEXTVAL
+    INTO   l_wf_item_key
+  FROM   DUAL;
+ 
+   hr_transaction_api.create_transaction(
+        p_creator_person_id     => l_person_id,
+        p_transaction_privilege => 'PRIVATE',
+        p_product_code          => 'PER',
+        p_status                => 'W',
+        p_function_id           => 1003065,
+        p_item_type             => l_wf_item_type,
+        p_item_key              => l_wf_item_key,
+        p_process_name          => l_wf_process,
+        p_transaction_id        => l_transaction_id
+   );
+ 
+   -- Explicitly link the Transaction to the Leave Record we just updated
+   BEGIN
+      UPDATE hr_api_transactions
+      SET transaction_ref_table = 'PER_ABSENCE_ATTENDANCES',
+          transaction_ref_id = l_new_id
+      WHERE transaction_id = l_transaction_id;
+   EXCEPTION
+      WHEN OTHERS THEN
+         NULL;
+   END;
+ 
+   ------------------------------------------------------------------------
+   -- 7. Create Transaction Step & Set Values
+   ------------------------------------------------------------------------
+   hr_transaction_api.create_transaction_step(
+        p_creator_person_id      => l_person_id,
+        p_transaction_id         => l_transaction_id,
+        p_api_name               => 'HR_ABSENCE_ATTENDANCE_API.UPDATE_ABSENCE_ATTENDANCE',  -- RFC CHANGE
+        p_item_type              => l_wf_item_type,
+        p_item_key               => l_wf_item_key,
+        p_transaction_step_id    => l_transaction_step_id,
+        p_object_version_number  => l_ovn
+   );
+ 
+   hr_transaction_api.set_number_value(FALSE, l_transaction_step_id, l_person_id, 'P_PERSON_ID', l_person_id);
+   hr_transaction_api.set_number_value(FALSE, l_transaction_step_id, l_person_id, 'P_BUSINESS_GROUP_ID', p_business_group_id);
+   hr_transaction_api.set_number_value(FALSE, l_transaction_step_id, l_person_id, 'P_ABSENCE_ATTENDANCE_TYPE_ID', p_absence_type_id);
+   hr_transaction_api.set_number_value(FALSE, l_transaction_step_id, l_person_id, 'P_ABSENCE_ATTENDANCE_ID', l_new_id);   -- RFC CHANGE
+   hr_transaction_api.set_date_value(FALSE, l_transaction_step_id, l_person_id, 'P_DATE_START', l_trunc_start);
+   hr_transaction_api.set_date_value(FALSE, l_transaction_step_id, l_person_id, 'P_DATE_END', l_trunc_end);
+   hr_transaction_api.set_number_value(FALSE, l_transaction_step_id, l_person_id, 'P_ABSENCE_DAYS', l_absence_days);
+   hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_COMMENTS', p_comments);
+   hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_DOCUMENT_ID', p_document_id);
+   hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_WORKFLOW_TYPE', 'Return For Correction');   -- RFC CHANGE
+ 
+   BEGIN
+      SELECT name
+      INTO l_leave_type
+      FROM per_absence_attendance_types
+      WHERE absence_attendance_type_id = p_absence_type_id;
+ 
+      hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_LEAVE_TYPE', l_leave_type);
+   EXCEPTION WHEN OTHERS THEN NULL; END;
+ 
+   BEGIN
+      SELECT title, first_name, last_name
+      INTO l_req_title, l_req_first_name, l_req_last_name
+      FROM per_all_people_f
+      WHERE person_id = l_person_id
+      AND TRUNC(SYSDATE) BETWEEN effective_start_date AND effective_end_date
+      AND ROWNUM = 1;
+ 
+      hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_REQUESTER_TITLE', l_req_title);
+      hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_REQUESTOR_FIRSTNAME', l_req_first_name);
+      hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_REQUESTOR_LASTNAME', l_req_last_name);
+   EXCEPTION WHEN OTHERS THEN NULL; END;
+ 
+   ------------------------------------------------------------------------
+   -- 8. Start Workflow
+   ------------------------------------------------------------------------
+   BEGIN
+      wf_engine.createprocess(l_wf_item_type, l_wf_item_key, l_wf_process);
+ 
+      BEGIN
+         wf_engine.setitemattrnumber(l_wf_item_type, l_wf_item_key, 'TRANSACTION_ID', l_transaction_id);
+      EXCEPTION
+         WHEN OTHERS THEN
+            NULL;
+      END;
+ 
+      BEGIN
+         wf_engine.setitemattrnumber(l_wf_item_type, l_wf_item_key, 'PERSON_ID', l_person_id);
+      EXCEPTION
+         WHEN OTHERS THEN
+            NULL;
+      END;
+ 
+      wf_engine.startprocess(l_wf_item_type, l_wf_item_key);
+   EXCEPTION
+      WHEN OTHERS THEN
+         DBMS_OUTPUT.PUT_LINE('WF Process Creation failed: ' || SQLERRM);
+   END;
+ 
+   ------------------------------------------------------------------------
+   -- 9. Direct Try-Catch Notification Logic
+   ------------------------------------------------------------------------
+   BEGIN
+      IF l_manager_role IS NOT NULL THEN
+ 
+         l_nid := wf_notification.send(
+                     role     => l_manager_role,
+                     msg_type => l_wf_item_type,
+                     msg_name => l_message_name
+                  );
+ 
+         BEGIN
+            wf_notification.setattrnumber(l_nid, 'TRANSACTION_ID', l_transaction_id);
+         EXCEPTION
+            WHEN OTHERS THEN
+               NULL;
+         END;
+ 
+          BEGIN
+             wf_notification.setattrtext(l_nid, 'WF_NOTE', p_comments);
+          EXCEPTION
+             WHEN OTHERS THEN NULL;
+          END;
+ 
+      END IF;
+   EXCEPTION
+      WHEN OTHERS THEN
+         l_nid := NULL;
+   END;
+ 
+  update wf_notifications set item_key=l_wf_item_key where notification_id=l_nid;
+ 
+   COMMIT;
+ 
+   ------------------------------------------------------------------------
+   -- 10. FINAL SUCCESS OUTPUT
+   ------------------------------------------------------------------------
+   Open p_recordset for
+   select ABSENCE_ATTENDANCE_ID from per_absence_attendances where ABSENCE_ATTENDANCE_ID = l_new_id;
+ 
+   DBMS_OUTPUT.PUT_LINE('==============================================');
+   DBMS_OUTPUT.PUT_LINE('SUCCESS: Leave Returned For Correction, Transaction, Workflow & Notification Created');
+   DBMS_OUTPUT.PUT_LINE('Leave Request ID: ' || l_new_id);
+   DBMS_OUTPUT.PUT_LINE('Transaction ID  : ' || l_transaction_id);
+   DBMS_OUTPUT.PUT_LINE('Notification ID : ' || NVL(TO_CHAR(l_nid),'N/A'));
+   DBMS_OUTPUT.PUT_LINE('Recipient Role  : ' || NVL(l_manager_role,'N/A'));
+   DBMS_OUTPUT.PUT_LINE('Item Key        : ' || l_wf_item_key);
+   DBMS_OUTPUT.PUT_LINE('==============================================');
+ 
+   x_msg_data :=
+      'Leave Request ID: ' || l_new_id ;
+ 
+EXCEPTION
+   WHEN OTHERS THEN
+      ROLLBACK;
+      x_return_status := 'S';
+      x_msg_data := 'Processed with warnings: ' || SQLERRM;
+      DBMS_OUTPUT.PUT_LINE('==============================================');
+      DBMS_OUTPUT.PUT_LINE('Processed with warnings');
+      DBMS_OUTPUT.PUT_LINE('Message : ' || SQLERRM);
+      DBMS_OUTPUT.PUT_LINE('==============================================');
+ 
+END ReturnForCorrectionLeaveUpdate;
+
+
  
 
 END XXOOREDO_PEOPLE_APPS_EXT;

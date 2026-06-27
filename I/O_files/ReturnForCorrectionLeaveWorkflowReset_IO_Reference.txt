@@ -1,0 +1,149 @@
+=========================================================================
+ XXOOREDO_PEOPLE_APPS_EXT.ReturnForCorrectionLeaveWorkflowReset
+ INPUT / OUTPUT REFERENCE
+ Author : Md Sohail Ali
+=========================================================================
+
+PURPOSE : Return-for-Correction variant of ExtendLeaveWorkflowReset.
+          For a given leave request (p_leave_request_id =
+          absence_attendance_id), it finds EVERY linked HRSSA transaction
+          (hr_api_transactions where transaction_ref_table =
+          'PER_ABSENCE_ATTENDANCES'), and for each one:
+            1. Closes its OPEN / MAIL notifications (status -> CLOSED)
+            2. Aborts the workflow item   (WF_ENGINE.ABORTPROCESS)
+            3. Cancels the transaction     (status -> CANCELED)
+
+          Structural copy of ExtendLeaveWorkflowReset. The only divergence
+          is the user_comment label written onto the closed notifications
+          ('Cancelled by ReturnForCorrectionLeaveWorkflowReset'),
+          tagged -- RFC CHANGE.
+
+          NOTE: this lives in XXOOREDO_PEOPLE_APPS_EXT (the source
+          ExtendLeaveWorkflowReset lives in XXOOREDO_PEOPLE_APPS_USG).
+
+
+=========================================================================
+ INPUT PARAMETERS
+=========================================================================
+ p_leave_request_id  NUMBER    absence_attendance_id        e.g. 6373331
+ x_return_status     OUT       'S' = success, 'E' = error
+ x_msg_data          OUT       Message text
+ p_recordset         OUT       REF CURSOR (single message row)
+
+
+=========================================================================
+ SAMPLE CALL
+=========================================================================
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+DECLARE
+  l_status VARCHAR2(1); l_msg VARCHAR2(4000); l_rs SYS_REFCURSOR;
+BEGIN
+  XXOOREDO_PEOPLE_APPS_EXT.ReturnForCorrectionLeaveWorkflowReset(
+     p_leave_request_id => 6373331,
+     x_return_status    => l_status,
+     x_msg_data         => l_msg,
+     p_recordset        => l_rs);
+  DBMS_OUTPUT.PUT_LINE('Status: '||l_status||' / '||l_msg);
+END;
+/
+
+
+=========================================================================
+ OUTPUT - SUCCESS  (confirmed test run)
+=========================================================================
+ x_return_status : S
+ x_msg_data      : Workflow reset completed successfully
+
+ p_recordset (one row):
+   <x_msg_data> = Workflow reset completed successfully
+
+ DBMS_OUTPUT (leave 6373331 had THREE linked transactions):
+   ----------------------------------------
+   Leave Workflow Reset Started
+   Leave Request ID : 6373331
+   ----------------------------------------
+   Processing Item Type=HRSSA, Item Key=853043
+   1 Notification(s) Closed
+   Workflow Aborted : HRSSA/853043
+   Transaction Cancelled : 7077349
+   Processing Item Type=HRSSA, Item Key=852933
+   1 Notification(s) Closed
+   Workflow Aborted : HRSSA/852933
+   Transaction Cancelled : 7077245
+   Processing Item Type=HRSSA, Item Key=LEAVE-4816-20260406141452
+   0 Notification(s) Closed
+   Workflow Aborted : HRSSA/LEAVE-4816-20260406141452
+   Transaction Cancelled : 7075150
+   Workflow reset completed successfully
+   Status: S / Workflow reset completed successfully
+
+
+=========================================================================
+ WHAT IT TOUCHES (per linked transaction)
+=========================================================================
+ wf_notifications      OPEN / MAIL rows for the item_key
+                       -> status = 'CLOSED', end_date = SYSDATE,
+                          user_comment = 'Cancelled by
+                          ReturnForCorrectionLeaveWorkflowReset',
+                          SENT_DATE = SYSDATE
+ Workflow item         WF_ENGINE.ABORTPROCESS(item_type, item_key)
+ hr_api_transactions   -> status = 'CANCELED', last_update_date = SYSDATE
+
+ Each of the three steps is wrapped in its own BEGIN/EXCEPTION block, so
+ a failure in one (e.g. a workflow already aborted) is logged to
+ DBMS_OUTPUT and the loop continues with the next transaction.
+
+ Important: this processes ALL transactions linked to the leave record
+ (original ApplyLeave + any ExtendLeaveUpdate / ReturnForCorrectionLeaveUpdate
+ transactions), not just the latest one. In the test run, leave 6373331
+ had three: 7077349, 7077245 and 7075150 - all were cancelled.
+
+
+=========================================================================
+ OUTPUT - ERROR / EDGE CASES
+=========================================================================
+ 1) p_leave_request_id is NULL:
+    x_return_status : E
+    x_msg_data      : Please Provide Leave Request ID
+    (no recordset opened)
+
+ 2) No linked transaction found for the leave request id:
+    x_return_status : E
+    x_msg_data      : No workflow transaction found for Leave Request ID
+    (no recordset opened)
+
+ 3) Unexpected error:
+    x_return_status : E
+    x_msg_data      : Error in ReturnForCorrectionLeaveWorkflowReset : <SQLERRM>
+    (ROLLBACK; recordset opened with the message)
+
+
+=========================================================================
+ VERIFICATION QUERY (run after the call)
+=========================================================================
+SELECT transaction_id, item_type, item_key, status
+FROM   hr_api_transactions
+WHERE  transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
+AND    transaction_ref_id    = 6373331;
+-- expect every row status = 'CANCELED'
+
+SELECT notification_id, status, end_date, user_comment
+FROM   wf_notifications
+WHERE  item_key IN (
+         SELECT item_key
+         FROM   hr_api_transactions
+         WHERE  transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
+         AND    transaction_ref_id    = 6373331)
+ORDER  BY notification_id;
+-- previously OPEN/MAIL rows now status = 'CLOSED'
+
+
+=========================================================================
+ CAUTION
+=========================================================================
+ This is destructive to the workflow chain: it aborts the workflow and
+ sets all linked transactions to CANCELED. After running it against a
+ leave request, that request is no longer a live workflow record - do not
+ reuse the same p_leave_request_id for further submit/approve testing.
+ Point follow-up tests at a fresh leave request.
+=========================================================================

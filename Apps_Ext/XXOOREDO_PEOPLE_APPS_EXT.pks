@@ -141,5 +141,33 @@ PROCEDURE UpdateDocumentRecord (
                         x_msg_data          OUT VARCHAR2,
                         p_recordset      OUT SYS_REFCURSOR
                      );
+                     
+                     
+  PROCEDURE ExtendLeaveGetDetails (
+    p_emp_num        IN  VARCHAR2 DEFAULT NULL,
+    p_email          IN  VARCHAR2 DEFAULT NULL,
+    p_username       IN  VARCHAR2 DEFAULT NULL,
+    p_request_id     IN  NUMBER,
+    x_return_status  OUT VARCHAR2,
+    x_msg_data       OUT VARCHAR2,
+    p_recordset      OUT SYS_REFCURSOR
+   );
+   
+   
+  PROCEDURE ReturnForCorrectionLeaveUpdate (
+                        p_emp_num           IN VARCHAR2,
+                        p_email             IN VARCHAR2,
+                        p_username          IN VARCHAR2,
+                        p_business_group_id IN NUMBER,
+                        p_absence_type_id   IN NUMBER,
+                        p_start_date        IN DATE,
+                        p_end_date          IN DATE,
+                        p_comments          IN VARCHAR2,
+                        p_document_id       IN   NUMBER,
+                        p_request_id        IN   NUMBER,       -- RFC CHANGE
+                        x_return_status     OUT VARCHAR2,
+                        x_msg_data          OUT VARCHAR2,
+                        p_recordset      OUT SYS_REFCURSOR
+                     );
 
 END XXOOREDO_PEOPLE_APPS_EXT;

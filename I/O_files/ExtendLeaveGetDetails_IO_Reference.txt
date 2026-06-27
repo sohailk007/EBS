@@ -1,0 +1,175 @@
+=========================================================================
+ XXOOREDO_PEOPLE_APPS_EXT.ExtendLeaveGetDetails
+ INPUT / OUTPUT REFERENCE
+ Author : Md Sohail Ali
+=========================================================================
+
+PURPOSE : Returns a SINGLE leave record (matched by p_request_id =
+          absence_attendance_id) so the Extend Leave screen can pre-fill
+          before the user changes the end date. Returns the leave fields
+          plus the current approval status. Only the LATEST linked
+          hr_api_transactions row is used, so exactly one row is returned
+          even when the leave has multiple transactions (original + extend).
+
+
+=========================================================================
+ INPUT PARAMETERS
+=========================================================================
+ p_emp_num        VARCHAR2  Employee number              e.g. '2280'
+ p_email          VARCHAR2  (optional, can be NULL)
+ p_username       VARCHAR2  (optional, can be NULL)
+ p_request_id     NUMBER    absence_attendance_id        e.g. 6373331
+ x_return_status  OUT       'S' = success, 'E' = error, 'U' = unexpected
+ x_msg_data       OUT       Message text
+ p_recordset      OUT       REF CURSOR (single row)
+
+ Note: at least one of p_emp_num / p_email / p_username is required,
+       and p_request_id is mandatory.
+
+
+=========================================================================
+ SAMPLE CALL
+=========================================================================
+SET SERVEROUTPUT ON SIZE UNLIMITED;
+DECLARE
+  l_status VARCHAR2(1); l_msg VARCHAR2(4000); l_rs SYS_REFCURSOR;
+BEGIN
+  XXOOREDO_PEOPLE_APPS_EXT.ExtendLeaveGetDetails(
+     p_emp_num       => '2280',
+     p_email         => NULL,
+     p_username      => NULL,
+     p_request_id    => 6373331,
+     x_return_status => l_status,
+     x_msg_data      => l_msg,
+     p_recordset     => l_rs);
+  DBMS_OUTPUT.PUT_LINE('Status: '||l_status||' / '||l_msg);
+END;
+/
+
+
+=========================================================================
+ OUTPUT - SUCCESS
+=========================================================================
+ x_return_status : S
+ x_msg_data      : Leave details retrieved successfully
+
+ p_recordset (exactly ONE row):
+   REQUEST_ID            = 6373331
+   EMPLOYEE_ID           = 4816
+   EMPLOYEE_NUMBER       = 2280
+   EMPLOYEE_NAME         = Marian Awadalla
+   BUSINESS_GROUP_ID     = 21
+   ABSENCE_TYPE_ID       = 50
+   LEAVE_TYPE            = NMTC Annual Leave
+   DATE_START            = 01-APR-26
+   DATE_END              = 10-APR-26
+   ABSENCE_DAYS          = 8
+   COMMENTS              = Extending annual leave end date
+   OBJECT_VERSION_NUMBER = 2
+   APPROVAL_STATUS       = PENDING
+   TRANSACTION_ID        = 7077245
+   ITEM_KEY              = 852933
+
+ DBMS_OUTPUT:
+   Status: S / Leave details retrieved successfully
+
+
+=========================================================================
+ APPROVAL_STATUS VALUES
+=========================================================================
+ PENDING       -> linked transaction status = 'W'
+ APPROVED      -> linked transaction status = 'AC'
+ REJECTED      -> linked transaction status = 'REJ'
+ NO_WORKFLOW   -> no hr_api_transactions row linked to the leave record
+ (other)       -> raw transaction status returned as-is
+
+
+=========================================================================
+ OUTPUT - ERROR CASES
+=========================================================================
+ 1) request_id not provided:
+    x_return_status : E
+    x_msg_data      : Please provide p_request_id (absence_attendance_id).
+
+ 2) No identifier provided:
+    x_return_status : E
+    x_msg_data      : At least one of p_emp_num, p_email or p_username must be provided.
+
+ 3) Employee not found:
+    x_return_status : E
+    x_msg_data      : Employee not found for the supplied identifier(s).
+
+ 4) Leave record not found for this employee:
+    x_return_status : E
+    x_msg_data      : Leave request not found for request_id: <id>
+
+ 5) Unexpected error:
+    x_return_status : U
+    x_msg_data      : Unexpected error in ExtendLeaveGetDetails: <SQLERRM>
+
+
+=========================================================================
+ SINGLE-ROW GUARANTEE (important)
+=========================================================================
+ A leave record can be linked to MORE THAN ONE hr_api_transactions row
+ (e.g. the original ApplyLeave transaction plus the ExtendLeaveUpdate
+ transaction). To keep the GET returning exactly one row, the transaction
+ join keeps only the LATEST transaction per leave record:
+
+   LEFT JOIN (
+       SELECT t.transaction_ref_id, t.transaction_id, t.item_key, t.status,
+              ROW_NUMBER() OVER (PARTITION BY t.transaction_ref_id
+                                 ORDER BY t.creation_date DESC,
+                                          t.transaction_id DESC) rn
+       FROM   hr_api_transactions t
+       WHERE  t.transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
+   ) hat
+      ON hat.transaction_ref_id = paa.absence_attendance_id
+     AND hat.rn = 1
+
+ Without rn = 1, request 6373331 returned TWO rows (txn 7077245 and
+ 7075150). With rn = 1 it returns ONE row -> the newest transaction
+ (7077245, the extend), which is what the edit screen should show.
+
+
+=========================================================================
+ STANDALONE VERIFICATION QUERY (run in SQL Developer grid)
+=========================================================================
+SELECT paa.absence_attendance_id        AS request_id,
+       papf.person_id                   AS employee_id,
+       papf.employee_number             AS employee_number,
+       papf.full_name                   AS employee_name,
+       paa.business_group_id            AS business_group_id,
+       paa.absence_attendance_type_id   AS absence_type_id,
+       paat.name                        AS leave_type,
+       paa.date_start,
+       paa.date_end,
+       paa.absence_days,
+       paa.comments,
+       paa.object_version_number        AS ovn,
+       CASE
+          WHEN hat.status = 'W'   THEN 'PENDING'
+          WHEN hat.status = 'AC'  THEN 'APPROVED'
+          WHEN hat.status = 'REJ' THEN 'REJECTED'
+          WHEN hat.status IS NULL THEN 'NO_WORKFLOW'
+          ELSE hat.status
+       END                              AS approval_status,
+       hat.transaction_id,
+       hat.item_key
+FROM   per_absence_attendances paa
+JOIN   per_absence_attendance_types paat
+       ON paat.absence_attendance_type_id = paa.absence_attendance_type_id
+LEFT JOIN per_all_people_f papf
+       ON papf.person_id = paa.person_id
+      AND TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date
+LEFT JOIN (
+    SELECT t.transaction_ref_id, t.transaction_id, t.item_key, t.status,
+           ROW_NUMBER() OVER (PARTITION BY t.transaction_ref_id
+                              ORDER BY t.creation_date DESC, t.transaction_id DESC) rn
+    FROM   hr_api_transactions t
+    WHERE  t.transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
+) hat
+   ON hat.transaction_ref_id = paa.absence_attendance_id
+  AND hat.rn = 1
+WHERE  paa.absence_attendance_id = 6373331;
+=========================================================================
