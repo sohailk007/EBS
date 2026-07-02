@@ -1,0 +1,97 @@
+=========================================================================
+ ProbationActionConfirmationContinuation                    (Md Sohail Ali)
+ Based on XXOOREDO_PEOPLE_APPS_USG.ActionConfirmContinuation
+=========================================================================
+
+PURPOSE
+  On APPROVE of a probation confirmation/continuation notification, marks
+  the employee's latest NMTC probation evaluation as termination-recommended
+  and sets the termination dates on their period of service.
+
+  Two UPDATEs run on APPROVE (tagged -- PROBATION CHANGE):
+    1. per_analysis_criteria.segment8 = 'Termination Recommended'
+       - scoped to id_flex_num = 50862 (NMTC_PROBATION_EVALUATION)
+       - matched by segment2 = employee_number (of p person)
+       - only the LATEST row (MAX analysis_criteria_id) is updated
+    2. per_periods_of_service : accepted/notified/projected_termination_date
+       = TRUNC(SYSDATE), leaving_reason = 'T', for the person.
+
+INPUT
+  p_notification_id   NUMBER    OPEN probation notification
+  p_action            VARCHAR2  'APPROVE' | 'REJECT'
+  p_comment           VARCHAR2  note
+  x_return_status     OUT       'S' | 'E' | 'U'
+  x_msg_data          OUT       message incl. row counts
+  p_recordset         OUT       message, transaction_id, notification_id,
+                                person_id, action, analysis_rows_updated,
+                                service_rows_updated
+
+PERSON RESOLUTION (from the notification)
+  hr_api_transactions.selected_person_id  (fallback creator_person_id),
+  else staged P_PERSON_ID value (joined via hr_api_transaction_steps).
+
+SAMPLE CALL
+  SET SERVEROUTPUT ON SIZE UNLIMITED;
+  DECLARE l_s VARCHAR2(1); l_m VARCHAR2(4000); l_rs SYS_REFCURSOR;
+  BEGIN
+    XXOOREDO_PEOPLE_APPS_EXT.ProbationActionConfirmationContinuation(
+       p_notification_id => <open_probation_nid>,
+       p_action => 'APPROVE', p_comment => 'Termination recommended',
+       x_return_status => l_s, x_msg_data => l_m, p_recordset => l_rs);
+    DBMS_OUTPUT.PUT_LINE(l_s||' / '||l_m);
+  END;
+  /
+
+DML VERIFIED (no-commit test, person_id 20300 / emp 2923)
+  analysis rows=1  service rows=1
+  -> updates only the newest NMTC probation row; older rows untouched.
+
+OUTPUT
+  APPROVE : S / Termination recommended for person_id <id>.
+                per_analysis_criteria rows=1, per_periods_of_service rows=1.
+  REJECT  : S / Action REJECT recorded ...; no termination changes applied.
+
+ERRORS
+  E  Invalid p_action ... (use APPROVE or REJECT)
+  E  Notification <nid> does not exist.
+  E  Notification <nid> is not OPEN (status = ...).
+  E  Could not resolve person_id from notification <nid>.
+  U  Unexpected error ... <SQLERRM>
+
+FIND A PROBATION PERSON (for a no-commit DML check)
+  SELECT pac.segment2 employee_number, papf.person_id, papf.full_name, pac.segment8
+  FROM   per_analysis_criteria pac
+  JOIN   per_all_people_f papf
+         ON papf.employee_number = pac.segment2
+        AND SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
+  WHERE  pac.id_flex_num = 50862
+  FETCH FIRST 10 ROWS ONLY;
+
+FIND AN OPEN PROBATION NOTIFICATION (for full APPROVE test)
+  SELECT notification_id, status, subject, message_name
+  FROM   wf_notifications
+  WHERE  status='OPEN' AND (subject LIKE '%robation%'
+         OR message_name LIKE '%PROBATION%' OR message_name LIKE '%CONFIRM%')
+  ORDER  BY begin_date DESC FETCH FIRST 20 ROWS ONLY;
+
+VERIFY AFTER A REAL RUN
+  SELECT accepted_termination_date, notified_termination_date,
+         projected_termination_date, leaving_reason
+  FROM   per_periods_of_service WHERE person_id = <id>;
+
+  SELECT analysis_criteria_id, segment2, segment8
+  FROM   per_analysis_criteria
+  WHERE  id_flex_num = 50862 AND segment2 = '<employee_number>'
+  ORDER  BY analysis_criteria_id DESC;   -- newest row shows the new value
+
+NOTES
+  - NMTC probation structure id_flex_num = 50862. (Phono=51082, FT=51083
+    are separate structures and are deliberately NOT touched.)
+  - "Latest evaluation" = MAX(analysis_criteria_id) per employee, since the
+    notification supplies only the person, not the specific evaluation row.
+    If the workflow stages the exact analysis_criteria_id, target that instead.
+  - Commits on success; remove COMMIT if an OAF AM owns the transaction.
+  - Part B does not reproduce the original ActionConfirmContinuation workflow
+    response logic (that body was not available); it performs the confirm DML
+    and reports status. Use Part A inside your own copy to keep WF handling.
+=========================================================================

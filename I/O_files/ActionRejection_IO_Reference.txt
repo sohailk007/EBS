@@ -1,0 +1,50 @@
+=========================================================================
+ ActionRejection    (Md Sohail Ali)  -- based on USG.ActionConfirmContinuation
+=========================================================================
+
+PURPOSE
+  Probation reject = recommend termination. On APPROVE, two UPDATEs:
+   1. per_analysis_criteria.segment8='Termination Recommended'
+      scoped: id_flex_num=50862 (NMTC), segment2=employee_number,
+      newest row only (MAX analysis_criteria_id).
+   2. per_periods_of_service: accepted/notified/projected_termination_date
+      =TRUNC(SYSDATE), leaving_reason='T'.
+
+PARAMS
+  p_notification_id NUMBER | p_action 'APPROVE'/'REJECT' | p_comment
+  OUT: x_return_status 'S'/'E'/'U', x_msg_data, p_recordset
+  Person resolved from notification (hr_api_transactions.selected_person_id).
+
+CALL
+  DECLARE l_s VARCHAR2(1); l_m VARCHAR2(4000); l_rs SYS_REFCURSOR;
+  BEGIN
+    XXOOREDO_PEOPLE_APPS_EXT.ActionRejection(
+      p_notification_id=>24100050, p_action=>'APPROVE',
+      p_comment=>'Rejected - termination recommended',
+      x_return_status=>l_s, x_msg_data=>l_m, p_recordset=>l_rs);
+    DBMS_OUTPUT.PUT_LINE(l_s||' / '||l_m);
+  END;
+  /
+
+OUTPUT
+  APPROVE : S / Termination recommended ... rows=1/1
+  REJECT  : S / no termination changes applied
+  E  bad action | notification not found | not OPEN | person unresolved
+  U  unexpected error
+
+VERIFIED
+  Compiles in _EXT. DML no-commit test (person 20300): analysis=1 service=1.
+  Invalid nid -> E/does not exist. Full APPROVE pending a live probation nid.
+
+VERIFY AFTER RUN
+  SELECT accepted_termination_date,leaving_reason FROM per_periods_of_service
+  WHERE person_id=<id>;
+  SELECT analysis_criteria_id,segment8 FROM per_analysis_criteria
+  WHERE id_flex_num=50862 AND segment2='<emp>' ORDER BY analysis_criteria_id DESC;
+
+NOTES
+  - Only NMTC struct 50862 (Phono 51082 / FT 51083 untouched).
+  - "Latest" = MAX(analysis_criteria_id); swap if workflow stages the exact id.
+  - Commits on success; drop COMMIT if an OAF AM owns the txn.
+  - Part B omits original WF-response logic; use Part A in your own copy for that.
+=========================================================================

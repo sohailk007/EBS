@@ -1,0 +1,64 @@
+=========================================================================
+ XXOOREDO_PEOPLE_APPS_EXT.WorkflowTransferManagerAction      (Md Sohail Ali)
+=========================================================================
+
+PURPOSE
+  Transfers an OPEN approval notification from one manager to another
+  (full handover). Manager A is unavailable -> pass Manager B's username
+  -> the request moves to Manager B. Manager A's worklist is emptied;
+  Manager B can Approve / Reject. Uses WF_NOTIFICATION.TRANSFER.
+
+INPUT
+  p_notification_id   NUMBER    OPEN notification          e.g. 24099654
+  p_manager_username  VARCHAR2  target manager user name   e.g. 'SADAYEKH'
+  p_comment           VARCHAR2  note on the notification
+  x_return_status     OUT       'S' | 'E' | 'U'
+  x_msg_data          OUT       message
+  p_recordset         OUT       notification after transfer
+
+SAMPLE CALL
+  SET SERVEROUTPUT ON SIZE UNLIMITED;
+  DECLARE l_s VARCHAR2(1); l_m VARCHAR2(4000); l_rs SYS_REFCURSOR;
+  BEGIN
+    XXOOREDO_PEOPLE_APPS_EXT.WorkflowTransferManagerAction(
+       p_notification_id => 24099654, p_manager_username => 'SADAYEKH',
+       p_comment => 'Covering manager - please action',
+       x_return_status => l_s, x_msg_data => l_m, p_recordset => l_rs);
+    DBMS_OUTPUT.PUT_LINE(l_s||' / '||l_m);
+  END;
+  /
+
+SUCCESS (confirmed)
+  S / Notification 24099654 transferred to manager SADAYEKH.
+      The previous manager (HR2280MA) no longer has this request.
+
+  wf_notifications after:
+    STATUS=OPEN  RECIPIENT_ROLE=SADAYEKH  ORIGINAL_RECIPIENT=SADAYEKH
+    FROM_ROLE=HR2280MA
+
+ERRORS (no transfer done)
+  E  No target manager supplied.
+  E  Notification <nid> does not exist.
+  E  Notification <nid> is not OPEN (status = CLOSED).      [confirmed]
+  E  Could not resolve an active application user for "<name>".
+  E  "<name>" is already the current recipient.
+  E  "<name>" has no active workflow role.
+  U  Unexpected error ... <SQLERRM>
+
+FIND AN OPEN ONE TO TRANSFER
+  SELECT notification_id, recipient_role, item_key, subject
+  FROM   wf_notifications
+  WHERE  status='OPEN' AND message_type='HRSSA'
+  ORDER  BY begin_date DESC FETCH FIRST 10 ROWS ONLY;
+  -- pick a row whose recipient_role differs from the target manager
+
+VERIFY
+  SELECT notification_id, status, recipient_role, original_recipient, from_role
+  FROM   wf_notifications WHERE notification_id = 24099654;
+  -- expect recipient_role = original_recipient = new manager
+
+NOTES
+  - Only OPEN notifications transfer (CLOSED / CANCELED rejected).
+  - Full handover: recipient_role AND original_recipient both move.
+  - Commits on success; remove COMMIT if an OAF AM owns the transaction.
+=========================================================================

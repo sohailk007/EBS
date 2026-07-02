@@ -169,5 +169,35 @@ PROCEDURE UpdateDocumentRecord (
                         x_msg_data          OUT VARCHAR2,
                         p_recordset      OUT SYS_REFCURSOR
                      );
+                     
+  
+  PROCEDURE ReturnForCorrectionLeaveWorkflowReset(
+    p_leave_request_id IN NUMBER,
+    x_return_status    OUT VARCHAR2,
+    x_msg_data         OUT VARCHAR2,
+    p_recordset         OUT SYS_REFCURSOR
+    );
+    
+    
+    PROCEDURE WorkflowTransferManagerAction(
+      p_notification_id   IN  NUMBER,
+      p_manager_username  IN  VARCHAR2,
+      p_comment           IN  VARCHAR2,
+      x_return_status     OUT VARCHAR2,
+      x_msg_data          OUT VARCHAR2,
+      p_recordset         OUT SYS_REFCURSOR
+      );
+      
+      
+  PROCEDURE ActionRejection
+  (
+      p_notification_id  IN  NUMBER,
+      p_action           IN  VARCHAR2,
+      p_comment          IN  VARCHAR2,
+      x_return_status    OUT VARCHAR2,
+      x_msg_data         OUT VARCHAR2,
+      p_recordset        OUT SYS_REFCURSOR
+  );
+       
 
 END XXOOREDO_PEOPLE_APPS_EXT;

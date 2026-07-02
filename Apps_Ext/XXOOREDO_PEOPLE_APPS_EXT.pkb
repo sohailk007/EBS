@@ -4186,6 +4186,546 @@ EXCEPTION
 END ReturnForCorrectionLeaveUpdate;
 
 
+/* =========================================================================
+   PROCEDURE Name : ReturnForCorrectionLeaveWorkflowReset
+   Description    : Return-for-Correction variant of ExtendLeaveWorkflowReset.
+                    Structural copy of
+                    XXOOREDO_PEOPLE_APPS_USG.ExtendLeaveWorkflowReset.
+                    For the given p_leave_request_id (absence_attendance_id),
+                    it finds every linked hr_api_transactions row
+                    (transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'),
+                    closes its OPEN/MAIL notifications, aborts the workflow
+                    item, and cancels the transaction.
+                    Identical logic to ExtendLeaveWorkflowReset; the only
+                    divergence (tagged -- RFC CHANGE) is the user_comment
+                    label written onto the closed notifications.
+   Change History :
+   =========================================================================
+   Author              Version   Dated          Details/Revision
+   =========================================================================
+   Md Sohail Ali       1.0       25.Jun.2026    Initial Creation - copied
+                                                from ExtendLeaveWorkflowReset
+   ========================================================================= */
+ 
+PROCEDURE ReturnForCorrectionLeaveWorkflowReset
+(
+    p_leave_request_id IN NUMBER,
+    x_return_status    OUT VARCHAR2,
+    x_msg_data         OUT VARCHAR2,
+    p_recordset         OUT SYS_REFCURSOR
+)
+AS
+ 
+    CURSOR c_trx IS
+       SELECT transaction_id,
+              item_type,
+              item_key,
+              status
+         FROM hr_api_transactions
+        WHERE transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
+          AND transaction_ref_id    = p_leave_request_id;
+ 
+    l_count NUMBER := 0;
+ 
+BEGIN
+ 
+    x_return_status := 'S';
+    x_msg_data      := NULL;
+ 
+    DBMS_OUTPUT.PUT_LINE('----------------------------------------');
+    DBMS_OUTPUT.PUT_LINE('Leave Workflow Reset Started');
+    DBMS_OUTPUT.PUT_LINE('Leave Request ID : ' || p_leave_request_id);
+    DBMS_OUTPUT.PUT_LINE('----------------------------------------');
+ 
+    ------------------------------------------------------------------
+    -- Validation
+    ------------------------------------------------------------------
+    IF p_leave_request_id IS NULL THEN
+ 
+       x_return_status := 'E';
+       x_msg_data      := 'Please Provide Leave Request ID';
+ 
+       RETURN;
+ 
+    END IF;
+ 
+    ------------------------------------------------------------------
+    -- Process all related HR Transactions
+    ------------------------------------------------------------------
+    FOR r IN c_trx LOOP
+ 
+        l_count := l_count + 1;
+ 
+        DBMS_OUTPUT.PUT_LINE(
+           'Processing Item Type='||r.item_type||
+           ', Item Key='||r.item_key
+        );
+ 
+        ----------------------------------------------------------------
+        -- Close Pending Notifications
+        ----------------------------------------------------------------
+        BEGIN
+ 
+            UPDATE wf_notifications
+               SET status            = 'CLOSED',
+                   end_date          = SYSDATE,
+                   user_comment      = 'Cancelled by ReturnForCorrectionLeaveWorkflowReset',   -- RFC CHANGE
+                   SENT_DATE  = SYSDATE
+             WHERE 1 = 1
+               AND item_key  = r.item_key
+               AND status IN ('OPEN','MAIL');
+ 
+            DBMS_OUTPUT.PUT_LINE(
+               SQL%ROWCOUNT || ' Notification(s) Closed'
+            );
+ 
+        EXCEPTION
+            WHEN OTHERS THEN
+               DBMS_OUTPUT.PUT_LINE(
+                  'Notification Close Error : '||SQLERRM
+               );
+        END;
+ 
+        ----------------------------------------------------------------
+        -- Abort Workflow Item
+        ----------------------------------------------------------------
+        BEGIN
+ 
+            WF_ENGINE.ABORTPROCESS
+            (
+                itemtype => r.item_type,
+                itemkey  => r.item_key
+            );
+ 
+            DBMS_OUTPUT.PUT_LINE(
+               'Workflow Aborted : '||
+               r.item_type||'/'||r.item_key
+            );
+ 
+        EXCEPTION
+            WHEN OTHERS THEN
+               DBMS_OUTPUT.PUT_LINE(
+                  'WF Abort Error : '||SQLERRM
+               );
+        END;
+ 
+        ----------------------------------------------------------------
+        -- Cancel HR API Transaction
+        ----------------------------------------------------------------
+        BEGIN
+ 
+            UPDATE hr_api_transactions
+               SET status            = 'CANCELED',
+                   last_update_date  = SYSDATE
+             WHERE transaction_id = r.transaction_id;
+ 
+            DBMS_OUTPUT.PUT_LINE(
+               'Transaction Cancelled : '||
+               r.transaction_id
+            );
+ 
+        EXCEPTION
+            WHEN OTHERS THEN
+               DBMS_OUTPUT.PUT_LINE(
+                  'Transaction Update Error : '||SQLERRM
+               );
+        END;
+ 
+    END LOOP;
+ 
+    ------------------------------------------------------------------
+    -- No Transaction Found
+    ------------------------------------------------------------------
+    IF l_count = 0 THEN
+ 
+       x_return_status := 'E';
+       x_msg_data      := 'No workflow transaction found for Leave Request ID';
+ 
+       RETURN;
+ 
+    END IF;
+ 
+    COMMIT;
+ 
+    x_return_status := 'S';
+    x_msg_data      := 'Workflow reset completed successfully';
+ 
+    DBMS_OUTPUT.PUT_LINE(x_msg_data);
+    open p_recordset for select x_msg_data from dual;
+ 
+EXCEPTION
+ 
+    WHEN OTHERS THEN
+ 
+       ROLLBACK;
+ 
+       x_return_status := 'E';
+       x_msg_data      := 'Error in ReturnForCorrectionLeaveWorkflowReset : ' || SQLERRM;
+ 
+       DBMS_OUTPUT.PUT_LINE(x_msg_data);
+       open p_recordset for select x_msg_data from dual;
+ 
+END ReturnForCorrectionLeaveWorkflowReset;
+
+
+
+
+
+PROCEDURE WorkflowTransferManagerAction
+(
+    p_notification_id   IN  NUMBER,
+    p_manager_username  IN  VARCHAR2,
+    p_comment           IN  VARCHAR2,
+    x_return_status     OUT VARCHAR2,
+    x_msg_data          OUT VARCHAR2,
+    p_recordset         OUT SYS_REFCURSOR
+)
+AS
+    l_new_role        wf_local_roles.name%TYPE;
+    l_status          wf_notifications.status%TYPE;
+    l_recipient_role  wf_notifications.recipient_role%TYPE;
+    l_item_type       wf_notifications.message_type%TYPE;
+    l_item_key        wf_notifications.item_key%TYPE;
+    l_role_chk        wf_local_roles.name%TYPE;
+    l_transaction_id  NUMBER;
+ 
+    -- business exceptions
+    e_no_username     EXCEPTION;
+    e_ntf_not_found   EXCEPTION;
+    e_ntf_not_open    EXCEPTION;
+    e_role_not_found  EXCEPTION;
+    e_role_invalid    EXCEPTION;
+    e_same_role       EXCEPTION;
+ 
+BEGIN
+    x_return_status := 'S';
+    x_msg_data      := NULL;
+ 
+    ------------------------------------------------------------------------
+    -- Transactional work block
+    ------------------------------------------------------------------------
+    BEGIN
+        --------------------------------------------------------------------
+        -- 0. Validate target manager username supplied
+        --------------------------------------------------------------------
+        IF p_manager_username IS NULL THEN
+            RAISE e_no_username;
+        END IF;
+ 
+        --------------------------------------------------------------------
+        -- 1. Validate the notification exists and is OPEN
+        --------------------------------------------------------------------
+        BEGIN
+            SELECT status, recipient_role, message_type, item_key
+              INTO l_status, l_recipient_role, l_item_type, l_item_key
+              FROM wf_notifications
+             WHERE notification_id = p_notification_id;
+        EXCEPTION
+            WHEN no_data_found THEN
+                RAISE e_ntf_not_found;
+        END;
+ 
+        IF l_status <> 'OPEN' THEN
+            RAISE e_ntf_not_open;
+        END IF;
+ 
+        --------------------------------------------------------------------
+        -- 2. Resolve the target manager to a workflow role (= FND user name)
+        --------------------------------------------------------------------
+        BEGIN
+            SELECT user_name
+              INTO l_new_role
+              FROM fnd_user
+             WHERE upper(user_name) = upper(p_manager_username)
+               AND NVL(end_date, SYSDATE + 1) > SYSDATE;
+        EXCEPTION
+            WHEN no_data_found THEN
+                RAISE e_role_not_found;
+        END;
+ 
+        --------------------------------------------------------------------
+        -- 3. Guard: do not transfer to the current recipient
+        --------------------------------------------------------------------
+        IF l_new_role = l_recipient_role THEN
+            RAISE e_same_role;
+        END IF;
+ 
+        --------------------------------------------------------------------
+        -- 4. Confirm the resolved user actually has a workflow role
+        --------------------------------------------------------------------
+        BEGIN
+            SELECT name
+              INTO l_role_chk
+              FROM wf_local_roles
+             WHERE name   = l_new_role
+               AND ROWNUM = 1;
+        EXCEPTION
+            WHEN no_data_found THEN
+                RAISE e_role_invalid;
+        END;
+ 
+        --------------------------------------------------------------------
+        -- 5. Transfer the notification (full handover)
+        --      new_role      => l_new_role -> becomes RECIPIENT and ORIGINAL
+        --      user          => NULL -> FROM_ROLE defaults to original recipient
+        --      action_source => NULL -> recipient-initiated action
+        --------------------------------------------------------------------
+        wf_notification.transfer(
+            p_notification_id,   -- nid
+            l_new_role,          -- new_role
+            p_comment,           -- forward_comment
+            NULL,                -- user
+            0,                   -- cnt
+            NULL                 -- action_source
+        );
+ 
+        COMMIT;   -- remove if the caller owns the transaction (e.g. OAF AM)
+ 
+        x_return_status := 'S';
+        x_msg_data      := 'Notification ' || p_notification_id
+                           || ' transferred to manager ' || l_new_role
+                           || '. The previous manager (' || l_recipient_role
+                           || ') no longer has this request.';
+ 
+    EXCEPTION
+        WHEN e_no_username THEN
+            ROLLBACK;
+            x_return_status := 'E';
+            x_msg_data      := 'No target manager supplied. Provide p_manager_username.';
+ 
+        WHEN e_ntf_not_found THEN
+            ROLLBACK;
+            x_return_status := 'E';
+            x_msg_data      := 'Notification ' || p_notification_id || ' does not exist.';
+ 
+        WHEN e_ntf_not_open THEN
+            ROLLBACK;
+            x_return_status := 'E';
+            x_msg_data      := 'Notification ' || p_notification_id
+                               || ' is not OPEN (current status = ' || l_status
+                               || '); it cannot be transferred.';
+ 
+        WHEN e_role_not_found THEN
+            ROLLBACK;
+            x_return_status := 'E';
+            x_msg_data      := 'Could not resolve an active application user for manager "'
+                               || p_manager_username || '".';
+ 
+        WHEN e_same_role THEN
+            ROLLBACK;
+            x_return_status := 'E';
+            x_msg_data      := 'Manager "' || l_new_role
+                               || '" is already the current recipient; nothing to transfer.';
+ 
+        WHEN e_role_invalid THEN
+            ROLLBACK;
+            x_return_status := 'E';
+            x_msg_data      := 'User "' || l_new_role
+                               || '" has no active workflow role and cannot receive the notification.';
+ 
+        WHEN OTHERS THEN
+            ROLLBACK;
+            x_return_status := 'U';
+            x_msg_data      := 'Unexpected error while transferring notification '
+                               || p_notification_id || ': ' || SUBSTR(SQLERRM, 1, 400);
+    END;
+ 
+    ------------------------------------------------------------------------
+    -- 6. Resolve transaction_id (best effort) for the return row
+    ------------------------------------------------------------------------
+    BEGIN
+        SELECT transaction_id
+          INTO l_transaction_id
+          FROM hr_api_transactions
+         WHERE item_key = l_item_key
+           AND ROWNUM   = 1;
+    EXCEPTION
+        WHEN OTHERS THEN
+            l_transaction_id := NULL;
+    END;
+ 
+    ------------------------------------------------------------------------
+    -- 7. Always return a result set describing the notification.
+    --    After a transfer, forwarded_to_role and original_recipient
+    --    should both show the new manager.
+    ------------------------------------------------------------------------
+    OPEN p_recordset FOR
+        SELECT x_msg_data              AS message,
+               l_transaction_id        AS transaction_id,
+               wn.notification_id,
+               wn.item_key,
+               wn.status,
+               wn.recipient_role        AS forwarded_to_role,
+               wn.original_recipient,
+               wn.from_role,
+               wn.message_type,
+               wn.message_name,
+               wn.subject,
+               wn.begin_date,
+               wn.sent_date
+          FROM wf_notifications wn
+         WHERE wn.notification_id = p_notification_id;
+ 
+END WorkflowTransferManagerAction;
+
+
+PROCEDURE ActionRejection
+(
+    p_notification_id  IN  NUMBER,
+    p_action           IN  VARCHAR2,
+    p_comment          IN  VARCHAR2,
+    x_return_status    OUT VARCHAR2,
+    x_msg_data         OUT VARCHAR2,
+    p_recordset        OUT SYS_REFCURSOR
+)
+AS
+    l_status          wf_notifications.status%TYPE;
+    l_item_type       wf_notifications.message_type%TYPE;
+    l_item_key        wf_notifications.item_key%TYPE;
+    l_transaction_id  NUMBER;
+    l_person_id       NUMBER;
+    l_action          VARCHAR2(30) := UPPER(TRIM(p_action));
+    l_ac_rows         NUMBER := 0;
+    l_pos_rows        NUMBER := 0;
+ 
+    e_ntf_not_found   EXCEPTION;
+    e_ntf_not_open    EXCEPTION;
+    e_no_person       EXCEPTION;
+    e_bad_action      EXCEPTION;
+BEGIN
+    x_return_status := 'S';
+    x_msg_data      := NULL;
+ 
+    -- 1. Validate action
+    IF l_action NOT IN ('APPROVE','APPROVED','REJECT','REJECTED') THEN
+        RAISE e_bad_action;
+    END IF;
+ 
+    -- 2. Notification must exist and be OPEN
+    BEGIN
+        SELECT status, message_type, item_key
+          INTO l_status, l_item_type, l_item_key
+          FROM wf_notifications
+         WHERE notification_id = p_notification_id;
+    EXCEPTION
+        WHEN no_data_found THEN RAISE e_ntf_not_found;
+    END;
+ 
+    IF l_status <> 'OPEN' THEN
+        RAISE e_ntf_not_open;
+    END IF;
+ 
+    -- 3. Resolve transaction + person from the notification.
+    --    selected_person_id is the subject employee; fall back to creator,
+    --    then to a staged P_PERSON_ID value if needed.
+    BEGIN
+        SELECT hat.transaction_id,
+               NVL(hat.selected_person_id, hat.creator_person_id)
+          INTO l_transaction_id, l_person_id
+          FROM hr_api_transactions hat
+         WHERE hat.item_type = l_item_type
+           AND hat.item_key  = l_item_key
+           AND ROWNUM = 1;
+    EXCEPTION
+        WHEN no_data_found THEN
+            l_transaction_id := NULL;
+            l_person_id      := NULL;
+    END;
+ 
+    IF l_person_id IS NULL AND l_transaction_id IS NOT NULL THEN
+        BEGIN
+            SELECT TO_NUMBER(v.varchar2_value)
+              INTO l_person_id
+              FROM hr_api_transaction_values v,
+                   hr_api_transaction_steps  s
+             WHERE s.transaction_id       = l_transaction_id
+               AND v.transaction_step_id  = s.transaction_step_id
+               AND v.name                 = 'P_PERSON_ID'
+               AND ROWNUM = 1;
+        EXCEPTION WHEN OTHERS THEN NULL;
+        END;
+    END IF;
+ 
+    IF l_person_id IS NULL THEN
+        RAISE e_no_person;
+    END IF;
+ 
+    -- 4. Apply the confirm DML on APPROVE only
+    IF l_action IN ('APPROVE','APPROVED') THEN
+ 
+        -- PROBATION CHANGE : mark termination recommended on the analysis row
+        UPDATE per_analysis_criteria pac
+           SET pac.segment8 = 'Termination Recommended'
+         WHERE pac.id_flex_num = 50862   -- NMTC_PROBATION_EVALUATION structure only
+           AND pac.segment2 IN (
+                 SELECT papf.employee_number
+                 FROM   per_all_people_f papf
+                 WHERE  papf.person_id = l_person_id
+                 AND    SYSDATE BETWEEN papf.effective_start_date
+                                    AND papf.effective_end_date)
+           AND pac.analysis_criteria_id = (   -- latest evaluation row only
+                 SELECT MAX(pac2.analysis_criteria_id)
+                 FROM   per_analysis_criteria pac2
+                 WHERE  pac2.id_flex_num = 50862
+                 AND    pac2.segment2    = pac.segment2);
+        l_ac_rows := SQL%ROWCOUNT;
+ 
+        -- PROBATION CHANGE : set termination dates and leaving reason
+        UPDATE per_periods_of_service
+           SET accepted_termination_date  = TRUNC(SYSDATE),
+               notified_termination_date  = TRUNC(SYSDATE),
+               projected_termination_date = TRUNC(SYSDATE),
+               leaving_reason             = 'T'
+         WHERE person_id = l_person_id;
+        l_pos_rows := SQL%ROWCOUNT;
+ 
+        COMMIT;
+ 
+        x_return_status := 'S';
+        x_msg_data      := 'Termination recommended for person_id '||l_person_id||
+                           '. per_analysis_criteria rows='||l_ac_rows||
+                           ', per_periods_of_service rows='||l_pos_rows||'.';
+    ELSE
+        -- REJECT : no confirm DML
+        x_return_status := 'S';
+        x_msg_data      := 'Action REJECT recorded for person_id '||l_person_id||
+                           '; no termination changes applied.';
+    END IF;
+ 
+    -- 5. Return result row
+    OPEN p_recordset FOR
+        SELECT x_msg_data          AS message,
+               l_transaction_id    AS transaction_id,
+               p_notification_id   AS notification_id,
+               l_person_id         AS person_id,
+               l_action            AS action,
+               l_ac_rows           AS analysis_rows_updated,
+               l_pos_rows          AS service_rows_updated
+          FROM dual;
+ 
+EXCEPTION
+    WHEN e_bad_action THEN
+        x_return_status := 'E';
+        x_msg_data := 'Invalid p_action "'||p_action||'". Use APPROVE or REJECT.';
+        OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+    WHEN e_ntf_not_found THEN
+        x_return_status := 'E';
+        x_msg_data := 'Notification '||p_notification_id||' does not exist.';
+        OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+    WHEN e_ntf_not_open THEN
+        x_return_status := 'E';
+        x_msg_data := 'Notification '||p_notification_id||' is not OPEN (status = '||l_status||').';
+        OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+    WHEN e_no_person THEN
+        x_return_status := 'E';
+        x_msg_data := 'Could not resolve person_id from notification '||p_notification_id||'.';
+        OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+    WHEN OTHERS THEN
+        ROLLBACK;
+        x_return_status := 'U';
+        x_msg_data := 'Unexpected error: '||SUBSTR(SQLERRM,1,400);
+        OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+END ActionRejection;
  
 
 END XXOOREDO_PEOPLE_APPS_EXT;
