@@ -198,6 +198,18 @@ PROCEDURE UpdateDocumentRecord (
       x_msg_data         OUT VARCHAR2,
       p_recordset        OUT SYS_REFCURSOR
   );
+  
+  
+  PROCEDURE DeleteEmergencyContact (
+    p_emp_num             IN  VARCHAR2 DEFAULT NULL,
+    p_email               IN  VARCHAR2 DEFAULT NULL,
+    p_username            IN  VARCHAR2 DEFAULT NULL,
+    p_contact_person_id   IN  NUMBER,                    -- emergency contact's person_id to remove (REQUIRED)
+    p_document_id         IN  NUMBER,
+    x_return_status       OUT VARCHAR2,
+    x_msg_data            OUT VARCHAR2,
+    p_recordset           OUT SYS_REFCURSOR
+    );
        
 
 END XXOOREDO_PEOPLE_APPS_EXT;
