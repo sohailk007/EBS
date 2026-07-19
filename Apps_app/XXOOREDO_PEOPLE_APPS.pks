@@ -405,15 +405,15 @@ PROCEDURE GetLeaveRequestPendingActions (
    ========================================================================= */
 
 PROCEDURE ActionLeaveRequest (
-                                p_emp_num           IN VARCHAR2, -- Manager's Identifier
-                                p_email             IN VARCHAR2, -- Manager's Identifier
-                                p_username          IN VARCHAR2, -- Manager's Identifier
-                                p_leave_request_id  IN NUMBER,
-                                p_action            IN VARCHAR2, -- 'APPROVE' or 'REJECT'
-                                p_comments          IN VARCHAR2, -- Manager's Comments
-                                x_return_status     OUT VARCHAR2,
-                                x_msg_data          OUT VARCHAR2,
-                                p_recordset         OUT SYS_REFCURSOR
+                                p_emp_num           IN  VARCHAR2, -- Manager's Identifier
+                                p_email             IN  VARCHAR2, -- Manager's Identifier
+                                p_username          IN  VARCHAR2, -- Manager's Identifier
+                                p_notification_id   IN  NUMBER,   -- Workflow Notification Id (drives resolution)
+                                p_action            IN  VARCHAR2, -- 'APPROVE' or 'REJECT'
+                                p_comments          IN  VARCHAR2, -- Manager's Comments
+                                x_return_status     OUT NOCOPY VARCHAR2,
+                                x_msg_data          OUT NOCOPY VARCHAR2,
+                                p_recordset         OUT NOCOPY SYS_REFCURSOR
                              );
                              
                              
@@ -680,7 +680,7 @@ PROCEDURE DeleteDependent (
     p_recordset      OUT SYS_REFCURSOR
 );
 
-
+/*
 PROCEDURE GetEmployeePendingActions_o1 (
     p_emp_num        IN  VARCHAR2,
     p_email          IN  VARCHAR2,
@@ -688,7 +688,7 @@ PROCEDURE GetEmployeePendingActions_o1 (
     x_return_status  OUT VARCHAR2,
     x_msg_data       OUT VARCHAR2,
     p_recordset      OUT SYS_REFCURSOR
-);
+); */
 
 PROCEDURE GetEmployeePendingActions (
     p_emp_num        IN  VARCHAR2,
@@ -698,5 +698,16 @@ PROCEDURE GetEmployeePendingActions (
     x_msg_data       OUT VARCHAR2,
     p_recordset      OUT SYS_REFCURSOR
 );
+  
+
+PROCEDURE ActionLeaveApproveReject
+(
+   p_notification_id    IN  NUMBER,
+   p_action             IN  VARCHAR2,          -- 'APPROVE' or 'REJECT'
+   p_comment            IN  VARCHAR2,
+   x_return_status      OUT NOCOPY VARCHAR2,
+   x_msg_data           OUT NOCOPY VARCHAR2,
+   p_recordset          OUT SYS_REFCURSOR
+);  
   
 END XXOOREDO_PEOPLE_APPS;

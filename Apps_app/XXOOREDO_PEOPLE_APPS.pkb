@@ -90,7 +90,7 @@ create or replace PACKAGE BODY XXOOREDO_PEOPLE_APPS AS
                           DECODE(papf.marital_status,'S','Single',
                                                      'M','Married',
                                                      'D','Divorce',
-                                                     substr(papf.marital_status,1,1),'W','Widwowed',NVL(papf.marital_status,'B'),'Bachelor') marital_status,
+                                                     'W','Widwowed') marital_status,
                          decode(papf.sex,'M','Male','F','Female','X') gender,
                          pa.telephone_number_1 Ooredoo_Mobile_Number,
                          papf.email_address    email_address,
@@ -102,7 +102,8 @@ create or replace PACKAGE BODY XXOOREDO_PEOPLE_APPS AS
                          perps.supervisor_design  Reporting_Manager_Designation,
                          nvl(papf.national_identifier,papf.attribute7) civil_id, 
                          papf.attribute20 civil_expiry_date,
-                         papf.date_of_birth  dob                     
+                         papf.date_of_birth  dob,
+                         papf.EFFECTIVE_START_DATE
                     FROM per_all_people_f         papf,     
                          per_all_assignments_f    paaf,
                          per_addresses              pa,
@@ -496,7 +497,7 @@ PROCEDURE GetEmpDependants (p_emp_num           IN VARCHAR2,
           AND SYSDATE BETWEEN papf.effective_start_date AND papf.effective_end_date
           AND SYSDATE BETWEEN papf_cont.effective_start_date AND papf_cont.effective_end_date
           AND papf.person_id = l_person_id
-          and pcr.CONTACT_PERSON_ID in (select CONTACT_PERSON_ID from per_contact_relationships where pcr.person_id = l_person_id and contact_type='EMRG');
+          and pcr.CONTACT_PERSON_ID not in (select CONTACT_PERSON_ID from per_contact_relationships where pcr.person_id = l_person_id and contact_type='EMRG');
         
       
   END GetEmpDependants;
@@ -1983,45 +1984,43 @@ BEGIN
    OPEN p_recordset FOR
 
       SELECT 
-          papf.person_id                          AS employee_id,
-          papf.employee_number                    AS employee_number,
-          papf.full_name                          AS employee_name,
-          papf.email_address                      AS employee_email,
+    papf.person_id                          AS employee_id,
+    papf.employee_number                    AS employee_number,
+    papf.full_name                          AS employee_name,
+    papf.email_address                      AS employee_email,
 
-          haou.attribute2                         AS coordinator_number,
-          papf2.full_name                         AS coordinator_name,
-          papf2.email_address                     AS coordinator_email,
-          phone2.phone_number                     AS coordinator_phone,
-          papf2.current_employee_flag             AS coordinator_status
+    haou.attribute2                         AS coordinator_number,
+    papf2.full_name                         AS coordinator_name,
 
-      FROM 
-          per_all_people_f           papf
-          JOIN per_all_assignments_f paaf
-            ON papf.person_id = paaf.person_id
-          JOIN hr_organization_units haou
-            ON paaf.organization_id = haou.organization_id
+    addr.telephone_number_3                 AS coordinator_email,
+    addr.telephone_number_1                 AS coordinator_phone,
 
-          LEFT JOIN per_all_people_f papf2
-            --ON papf2.employee_number = haou.attribute2
-            ON LTRIM(papf2.employee_number, '0') = LTRIM(haou.attribute2, '0')
-           AND SYSDATE BETWEEN papf2.effective_start_date
-                           AND papf2.effective_end_date
+    papf2.current_employee_flag             AS coordinator_status
 
-          LEFT JOIN per_phones phone2
-            ON phone2.parent_id = papf2.person_id
-           AND phone2.parent_table = 'PER_ALL_PEOPLE_F'
---           AND phone2.phone_type = 'W1'
---           AND SYSDATE BETWEEN phone2.date_from
---                           AND NVL(phone2.date_to, SYSDATE)
+FROM per_all_people_f papf
 
-      WHERE 
-          papf.person_id = l_person_id
-          AND paaf.primary_flag = 'Y'
-          AND paaf.assignment_type = 'E'
-          AND SYSDATE BETWEEN papf.effective_start_date
-                          AND papf.effective_end_date
-          AND SYSDATE BETWEEN paaf.effective_start_date
-                          AND paaf.effective_end_date;
+JOIN per_all_assignments_f paaf
+  ON papf.person_id = paaf.person_id
+
+JOIN hr_organization_units haou
+  ON paaf.organization_id = haou.organization_id
+
+LEFT JOIN per_all_people_f papf2
+  ON LTRIM(papf2.employee_number, '0') = LTRIM(haou.attribute2, '0')
+ AND SYSDATE BETWEEN papf2.effective_start_date
+                 AND papf2.effective_end_date
+
+LEFT JOIN per_addresses addr
+  ON addr.person_id = papf2.person_id
+ AND addr.primary_flag = 'Y'
+
+WHERE papf.person_id = l_person_id
+  AND paaf.primary_flag = 'Y'
+  AND paaf.assignment_type = 'E'
+  AND SYSDATE BETWEEN papf.effective_start_date
+                  AND papf.effective_end_date
+  AND SYSDATE BETWEEN paaf.effective_start_date
+                  AND paaf.effective_end_date;
 
 
    ------------------------------------------------------------------------
@@ -2677,7 +2676,9 @@ BEGIN
        ,p_business_group_id             => p_business_group_id
        ,p_absence_attendance_type_id    => p_absence_type_id
        ,p_date_start                    => l_trunc_start
+       ,p_time_start                    => '08:00'
        ,p_date_end                      => l_trunc_end
+       ,p_time_end                      => '17:00'
        ,p_absence_days                  => l_absence_days
        ,p_absence_hours                 => l_absence_hours
        ,p_absence_attendance_id         => l_absence_attendance_id
@@ -2692,6 +2693,82 @@ BEGIN
        ,p_dur_overwritten_warning       => l_dur_overwritten_warning
        );
        
+       IF l_exceeds_pto_entit_warning THEN
+           DECLARE
+               l_net_entitlement NUMBER := 0;
+           BEGIN
+               BEGIN
+                    SELECT NVL(TO_NUMBER(fab.accrual DEFAULT 0 ON CONVERSION ERROR), 0)
+                    INTO l_net_entitlement
+                    FROM nmt.ft_accrual_balance fab, per_all_people_f papf 
+                    WHERE papf.person_id = l_person_id 
+                    AND papf.employee_number = fab.employee_number 
+                    AND TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date 
+                    AND ROWNUM = 1;
+               EXCEPTION
+                   WHEN OTHERS THEN
+                       l_net_entitlement := 0;
+               END;
+               
+               x_msg_data := 'You have applied for more leave than available leave balance. Your available leave balance is ' || l_net_entitlement;
+           EXCEPTION
+               WHEN OTHERS THEN
+                   x_msg_data := 'You have applied for more leave than available leave balance. Your available leave balance is 0';
+           END;
+           x_return_status := 'E';
+           OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+           DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+           RETURN;
+       END IF;
+
+       IF l_dur_dys_less_warning THEN
+           x_msg_data := 'Validation failed: The duration in days is less than the calculated duration.';
+           x_return_status := 'E';
+           OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+           DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+           RETURN;
+       END IF;
+
+       IF l_dur_hrs_less_warning THEN
+           x_msg_data := 'Validation failed: The duration in hours is less than the calculated duration.';
+           x_return_status := 'E';
+           OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+           DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+           RETURN;
+       END IF;
+
+       IF l_exceeds_run_total_warning THEN
+           x_msg_data := 'Validation failed: This absence exceeds the running total for this absence type.';
+           x_return_status := 'E';
+           OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+           DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+           RETURN;
+       END IF;
+
+       IF l_abs_overlap_warning THEN
+           x_msg_data := 'Validation failed: Absence overlaps with an existing leave record for this period.';
+           x_return_status := 'E';
+           OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+           DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+           RETURN;
+       END IF;
+
+       IF l_abs_day_after_warning THEN
+           x_msg_data := 'Validation failed: There is an absence recorded the day after this one.';
+           x_return_status := 'E';
+           OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+           DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+           RETURN;
+       END IF;
+
+       IF l_dur_overwritten_warning THEN
+           x_msg_data := 'Validation failed: The absence duration has been overwritten.';
+           x_return_status := 'E';
+           OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+           DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+           RETURN;
+       END IF;
+
        x_msg_data := 'Validation successful';
        x_return_status := 'S';
        OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
@@ -2700,12 +2777,33 @@ BEGIN
    EXCEPTION
        WHEN OTHERS THEN
            x_return_status := 'E';
-           x_msg_data := 'Validation failed: ' || SQLERRM;
+           IF SQLERRM LIKE '%V_MSG_PENDING_LEAVES%' THEN
+               DECLARE
+                   l_net_entitlement NUMBER := 0;
+               BEGIN
+                   SELECT NVL(TO_NUMBER(fab.accrual DEFAULT 0 ON CONVERSION ERROR), 0)
+                   INTO l_net_entitlement
+                   FROM nmt.ft_accrual_balance fab, per_all_people_f papf 
+                   WHERE papf.person_id = l_person_id 
+                   AND papf.employee_number = fab.employee_number 
+                   AND TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date 
+                   AND ROWNUM = 1;
+                   
+                   x_msg_data := 'You have applied for more leave than available leave balance. Your available leave balance is ' || l_net_entitlement;
+               EXCEPTION
+                   WHEN OTHERS THEN
+                       x_msg_data := 'You have applied for more leave than available leave balance. Your available leave balance is 0';
+               END;
+           ELSE
+               x_msg_data := 'Validation failed: ' || SQLERRM;
+           END IF;
            OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
            DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
    END;
 
 END ValidateLeave;
+
+
 
 
 /* =========================================================================
@@ -2794,6 +2892,7 @@ BEGIN
    ------------------------------------------------------------------------
    -- 1. Pre-validation via ValidateLeave
    ------------------------------------------------------------------------
+   
    ValidateLeave(
       p_emp_num           => p_emp_num,
       p_email             => p_email,
@@ -2807,7 +2906,7 @@ BEGIN
       x_return_status     => l_val_status,
       x_msg_data          => l_val_msg,
       p_recordset         => l_val_recordset
-   );
+   ); 
 
    IF l_val_status = 'E' THEN
       x_return_status := 'E';
@@ -2891,8 +2990,8 @@ BEGIN
    ------------------------------------------------------------------------
    -- 2. Prepare Dates & Calculate Working Days
    ------------------------------------------------------------------------
-   l_trunc_start := TRUNC(p_start_date);
-   l_trunc_end   := TRUNC(p_end_date);
+   l_trunc_start := p_start_date;
+   l_trunc_end   := p_end_date;
 
    IF l_trunc_start > l_trunc_end THEN
       x_msg_data := 'Start Date cannot be greater than End Date';
@@ -3038,7 +3137,9 @@ BEGIN
    hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_COMMENTS', p_comments);
    hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_DOCUMENT_ID', p_document_id);
    hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_WORKFLOW_TYPE', 'Apply Leave');
-
+   
+   -- Adding Leave Request ID to the transaction step values
+   hr_transaction_api.set_varchar2_value(FALSE, l_transaction_step_id, l_person_id, 'P_LEAVE_REQUEST_ID', TO_CHAR(l_new_id));
    -- Fetching New Leave Type Attribute
    BEGIN
       SELECT name 
@@ -3120,6 +3221,13 @@ BEGIN
                      msg_type => l_wf_item_type,
                      msg_name => l_message_name
                   );
+        /*          
+        wf_notification.setattrtext
+         (
+            nid    => l_nid,
+            aname  => 'SUBJECT',
+            avalue => 'Leave Of Absence  V4.0 for '||l_req_first_name||' requires approval'
+         );  */
          
          BEGIN
             wf_notification.setattrnumber(l_nid, 'TRANSACTION_ID', l_transaction_id);
@@ -3144,6 +3252,10 @@ BEGIN
 
 
   update wf_notifications set item_key=l_wf_item_key where notification_id=l_nid;
+  UPDATE wf_notifications
+  SET item_key = l_wf_item_key,
+      subject  = 'Leave Of Absence V4.0 for ' || l_req_first_name || ' requires approval'
+  WHERE notification_id = l_nid;
 
    COMMIT;
 
@@ -3179,6 +3291,7 @@ EXCEPTION
       DBMS_OUTPUT.PUT_LINE('==============================================');
 
 END ApplyLeave;
+
 
 
 
@@ -3629,36 +3742,41 @@ END GetLeaveRequestPendingActions;
    =========================================================================
    Prem Mohammed             1.0         27.Mar.2026    Initial Creation
    ========================================================================= */
-
 PROCEDURE ActionLeaveRequest (
-                                p_emp_num           IN VARCHAR2, -- Manager's Identifier
-                                p_email             IN VARCHAR2, -- Manager's Identifier
-                                p_username          IN VARCHAR2, -- Manager's Identifier
-                                p_leave_request_id  IN NUMBER,
-                                p_action            IN VARCHAR2, -- 'APPROVE' or 'REJECT'
-                                p_comments          IN VARCHAR2, -- Manager's Comments
-                                x_return_status     OUT VARCHAR2,
-                                x_msg_data          OUT VARCHAR2,
-                                p_recordset         OUT SYS_REFCURSOR
+                                p_emp_num           IN  VARCHAR2, -- Manager's Identifier
+                                p_email             IN  VARCHAR2, -- Manager's Identifier
+                                p_username          IN  VARCHAR2, -- Manager's Identifier
+                                p_notification_id   IN  NUMBER,   -- Workflow Notification Id (drives resolution)
+                                p_action            IN  VARCHAR2, -- 'APPROVE' or 'REJECT'
+                                p_comments          IN  VARCHAR2, -- Manager's Comments
+                                x_return_status     OUT NOCOPY VARCHAR2,
+                                x_msg_data          OUT NOCOPY VARCHAR2,
+                                p_recordset         OUT NOCOPY SYS_REFCURSOR
                              ) AS
 
    ------------------------------------------------------------------------
-   -- Local Variables Declarations
+   -- Local Variable Declarations
    ------------------------------------------------------------------------
-   l_actor_person_id      NUMBER;
-   l_transaction_id       NUMBER;
-   l_leave_exists         NUMBER;
-   l_notification_id      NUMBER;
-   
-   -- Notification cleanup cursor
+   l_actor_person_id   NUMBER;
+   l_transaction_id    NUMBER;
+   l_leave_request_id  NUMBER;        -- Resolved from the notification chain
+   l_item_type         VARCHAR2(30);
+   l_item_key          VARCHAR2(240);
+   l_current_status    VARCHAR2(30);
+   l_notif_status      VARCHAR2(30);
+   l_leave_exists      NUMBER;
+   l_notification_id   NUMBER;
+
+   -- Notification cleanup cursor: closes every OPEN notification that
+   -- carries this transaction's TRANSACTION_ID attribute.
    CURSOR c_open_notifications (p_txn_id NUMBER) IS
       SELECT wn.notification_id
-      FROM wf_notifications wn
-      JOIN wf_notification_attributes wna 
-        ON wn.notification_id = wna.notification_id
-      WHERE wna.name = 'TRANSACTION_ID'
-        AND wna.number_value = p_txn_id
-        AND wn.status = 'OPEN';
+      FROM   wf_notifications wn
+      JOIN   wf_notification_attributes wna
+        ON   wn.notification_id = wna.notification_id
+      WHERE  wna.name = 'TRANSACTION_ID'
+        AND  wna.number_value = p_txn_id
+        AND  wn.status = 'OPEN';
 
 BEGIN
 
@@ -3675,9 +3793,9 @@ BEGIN
    ------------------------------------------------------------------------
    -- 1. Validation of Mandatory Parameters
    ------------------------------------------------------------------------
-   IF p_leave_request_id IS NULL THEN
+   IF p_notification_id IS NULL THEN
       x_return_status := 'E';
-      x_msg_data := 'Please Provide Leave Request ID';
+      x_msg_data := 'Please Provide Notification ID';
       OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
       DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
       RETURN;
@@ -3694,6 +3812,7 @@ BEGIN
    IF (p_emp_num IS NULL AND p_email IS NULL AND p_username IS NULL) THEN
       x_return_status := 'E';
       x_msg_data := 'Please Provide Manager/Actor identifier (Emp Num, Email, or Username)';
+      OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
       DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
       RETURN;
    END IF;
@@ -3703,15 +3822,15 @@ BEGIN
    ------------------------------------------------------------------------
    BEGIN
       SELECT DISTINCT papf.person_id
-      INTO l_actor_person_id
-      FROM per_all_people_f papf, fnd_user fu
-      WHERE papf.person_id = fu.employee_id(+)
-      AND TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date
-      AND (
-             papf.employee_number = p_emp_num
-          OR UPPER(papf.email_address) = UPPER(p_email)
-          OR fu.user_name = p_username
-          );
+      INTO   l_actor_person_id
+      FROM   per_all_people_f papf, fnd_user fu
+      WHERE  papf.person_id = fu.employee_id(+)
+      AND    TRUNC(SYSDATE) BETWEEN papf.effective_start_date AND papf.effective_end_date
+      AND    (
+                papf.employee_number      = p_emp_num
+             OR UPPER(papf.email_address) = UPPER(p_email)
+             OR fu.user_name              = p_username
+             );
    EXCEPTION
       WHEN NO_DATA_FOUND THEN
          x_return_status := 'E';
@@ -3728,74 +3847,151 @@ BEGIN
    END;
 
    ------------------------------------------------------------------------
-   -- 3. Validate Leave Exists, Fetch Transaction ID & Check Status
+   -- 3. Resolve Leave Request context FROM the Notification
+   --    Chain:  NOTIFICATION_ID
+   --              -> ITEM_TYPE / ITEM_KEY   (WF_ITEM_ACTIVITY_STATUSES;
+   --                 fallback = parse WF_NOTIFICATIONS.CONTEXT)
+   --              -> HR_API_TRANSACTIONS    (matched on ITEM_TYPE/ITEM_KEY)
+   --              -> TRANSACTION_REF_ID     (= Leave Request / Absence Id)
    ------------------------------------------------------------------------
-   DECLARE
-      l_current_status VARCHAR2(10);
+
+   -- 3a. Confirm the notification exists.
    BEGIN
-      -- First check if the physical record still exists
-      SELECT COUNT(1) INTO l_leave_exists
-      FROM per_absence_attendances
-      WHERE absence_attendance_id = p_leave_request_id;
-
-      IF l_leave_exists = 0 THEN
-          x_return_status := 'E';
-          x_msg_data := 'Leave Request not found. It may have already been rejected/deleted.';
-          OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
-          DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
-          RETURN;
-      END IF;
-
-      -- Fetch the associated transaction ID and its current STATUS
-      SELECT transaction_id, status 
-      INTO   l_transaction_id, l_current_status
-      FROM   hr_api_transactions
-      WHERE  transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
-        AND  transaction_ref_id = p_leave_request_id
-        AND  ROWNUM = 1;
-
-      -- NEW: Prevent Double-Approval or Action on already processed requests
-      IF l_current_status = 'AC' THEN
-          x_return_status := 'E';
-          x_msg_data := 'VALIDATION_ERROR: This leave request is already APPROVED and cannot be processed again.';
-          OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
-          DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
-          RETURN;
-      ELSIF l_current_status = 'REJ' THEN
-          x_return_status := 'E';
-          x_msg_data := 'VALIDATION_ERROR: This leave request was already REJECTED.';
-          OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
-          DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
-          RETURN;
-      END IF;
-
+      SELECT wn.status
+      INTO   l_notif_status
+      FROM   wf_notifications wn
+      WHERE  wn.notification_id = p_notification_id;
    EXCEPTION
       WHEN NO_DATA_FOUND THEN
-          l_transaction_id := NULL; -- Proceed if transaction record is missing (audit gap)
-      WHEN OTHERS THEN
-          x_return_status := 'E';
-          x_msg_data := 'Error fetching Leave Request context: ' || SQLERRM;
-          DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
-          RETURN;
+         x_return_status := 'E';
+         x_msg_data := 'Notification ID ' || p_notification_id || ' not found';
+         OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+         DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+         RETURN;
    END;
 
+   -- 3b. Resolve ITEM_TYPE / ITEM_KEY.
+   --     WF_NOTIFICATIONS has no ITEM_KEY column, so the live link is
+   --     WF_ITEM_ACTIVITY_STATUSES. If that row has been purged we fall
+   --     back to parsing CONTEXT ('ITEMTYPE:ITEMKEY:ACTID') on the notif.
+   BEGIN
+      SELECT wn.message_type,
+                   wn.item_key
+            INTO   l_item_type, l_item_key
+            FROM   wf_notifications wn
+            WHERE  wn.notification_id = p_notification_id
+--            AND    wn.context IS NOT NULL
+            AND    ROWNUM = 1;
+   EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+         BEGIN
+            SELECT wn.message_type,
+                   wn.item_key
+            INTO   l_item_type, l_item_key
+            FROM   wf_notifications wn
+            WHERE  wn.notification_id = p_notification_id;
+--            AND    wn.context IS NOT NULL;
+         EXCEPTION
+            WHEN NO_DATA_FOUND THEN
+               l_item_type := NULL;
+               l_item_key  := NULL;
+         END;
+   END;
+
+   IF l_item_key IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data := 'Unable to resolve workflow item (ITEM_KEY) for Notification ' || p_notification_id;
+      OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+      DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+      RETURN;
+   END IF;
+
+   -- 3c. Resolve the HR transaction and the underlying Leave Request Id.
+   BEGIN
+      SELECT hat.transaction_id,
+             hat.transaction_ref_id,
+             hat.status
+      INTO   l_transaction_id,
+             l_leave_request_id,
+             l_current_status
+      FROM   hr_api_transactions hat
+      WHERE  hat.item_type = l_item_type
+      AND    hat.item_key  = l_item_key
+      AND    hat.transaction_ref_table = 'PER_ABSENCE_ATTENDANCES'
+      AND    ROWNUM = 1;
+   EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+         x_return_status := 'E';
+         x_msg_data := 'No Leave (PER_ABSENCE_ATTENDANCES) transaction found for Notification ' || p_notification_id;
+         OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+         DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+         RETURN;
+   END;
+
+   IF l_leave_request_id IS NULL THEN
+      x_return_status := 'E';
+      x_msg_data := 'Transaction resolved but TRANSACTION_REF_ID (Leave Request Id) is NULL for Notification ' || p_notification_id;
+      OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+      DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+      RETURN;
+   END IF;
+
+   DBMS_OUTPUT.PUT_LINE('Notification Status   : ' || l_notif_status);
+   DBMS_OUTPUT.PUT_LINE('Resolved Item Type    : ' || l_item_type);
+   DBMS_OUTPUT.PUT_LINE('Resolved Item Key     : ' || l_item_key);
+   DBMS_OUTPUT.PUT_LINE('Resolved Transaction  : ' || l_transaction_id);
+   DBMS_OUTPUT.PUT_LINE('Resolved Leave Req Id : ' || l_leave_request_id);
+
    ------------------------------------------------------------------------
-   -- 4. Process the Workflow Notifications (Close them)
+   -- 4. Validate the base Leave record & guard against re-processing
+   ------------------------------------------------------------------------
+   SELECT COUNT(1)
+   INTO   l_leave_exists
+   FROM   per_absence_attendances
+   WHERE  absence_attendance_id = l_leave_request_id;
+
+   IF l_leave_exists = 0 THEN
+      x_return_status := 'E';
+      x_msg_data := 'Leave Request not found. It may have already been rejected/deleted.';
+      OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+      DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+      RETURN;
+   END IF;
+
+   IF l_current_status = 'AC' THEN
+      x_return_status := 'E';
+      x_msg_data := 'VALIDATION_ERROR: This leave request is already APPROVED and cannot be processed again.';
+      OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+      DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+      RETURN;
+   ELSIF l_current_status = 'REJ' THEN
+      x_return_status := 'E';
+      x_msg_data := 'VALIDATION_ERROR: This leave request was already REJECTED.';
+      OPEN p_recordset FOR SELECT x_msg_data AS message FROM dual;
+      DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"');
+      RETURN;
+   END IF;
+
+   ------------------------------------------------------------------------
+   -- 5. Close the open Workflow Notifications for this transaction
    ------------------------------------------------------------------------
    IF l_transaction_id IS NOT NULL THEN
       FOR rec IN c_open_notifications(l_transaction_id) LOOP
          BEGIN
-           l_notification_id := rec.notification_id;
-            -- Cancel the notification so it leaves the manager's queue
-            UPDATE wf_notifications 
-            SET status = 'CLOSED', end_date=sysdate             
-            WHERE NOTIFICATION_ID = rec.notification_id;
+            l_notification_id := rec.notification_id;
+
+            UPDATE wf_notifications
+               SET status   = 'CLOSED',
+                   end_date = SYSDATE
+             WHERE notification_id = rec.notification_id;
+
             wf_notification.cancel(
-                nid    => rec.notification_id, 
-                cancel_comment => 'Actioned via API (' || UPPER(p_action) || ')'
-            ); 
-            
-           
+               nid            => rec.notification_id,
+               cancel_comment => SUBSTR('Actioned via API (' || UPPER(p_action) || ')'
+                                        || CASE WHEN p_comments IS NOT NULL
+                                                THEN ' - ' || p_comments END, 1, 4000)
+            );
+            commit;
          EXCEPTION
             WHEN OTHERS THEN
                NULL; -- Silent catch to avoid breaking the DB transaction
@@ -3804,63 +4000,71 @@ BEGIN
    END IF;
 
    ------------------------------------------------------------------------
-   -- 5. Perform the Core Database Action
+   -- 6. Perform the Core Database Action
    ------------------------------------------------------------------------
    IF UPPER(p_action) = 'APPROVE' THEN
-      
-      -- Update Transaction Status to 'AC' (Approved/Complete)
-      IF l_transaction_id IS NOT NULL THEN
-         UPDATE hr_api_transactions 
-         SET status = 'AC', 
-             last_update_date = SYSDATE, 
-             last_updated_by = fnd_global.user_id
-         WHERE transaction_id = l_transaction_id;         
-      END IF;
 
+      IF l_transaction_id IS NOT NULL THEN
+         UPDATE hr_api_transactions
+            SET status           = 'AC',
+                last_update_date = SYSDATE,
+                last_updated_by  = fnd_global.user_id
+          WHERE transaction_id = l_transaction_id;
+          
+          UPDATE wf_notifications
+               SET status   = 'CLOSED',
+                   end_date = SYSDATE
+             WHERE notification_id = p_notification_id;
+      END IF;
       -- Base table record is kept untouched.
 
    ELSIF UPPER(p_action) = 'REJECT' THEN
-      
-      -- Update Transaction Status to 'REJ' (Rejected)
+
       IF l_transaction_id IS NOT NULL THEN
-         UPDATE hr_api_transactions 
-         SET status = 'REJ', 
-             last_update_date = SYSDATE, 
-             last_updated_by = fnd_global.user_id
-         WHERE transaction_id = l_transaction_id;
+         UPDATE hr_api_transactions
+            SET status           = 'REJ',
+                last_update_date = SYSDATE,
+                last_updated_by  = fnd_global.user_id
+          WHERE transaction_id = l_transaction_id;
       END IF;
 
       -- Delete the leave request from the base table since it was denied
-      DELETE FROM per_absence_attendances 
-      WHERE absence_attendance_id = p_leave_request_id;
-      
-   END IF;  
+      DELETE FROM per_absence_attendances
+       WHERE absence_attendance_id = l_leave_request_id;
 
-   COMMIT;  
+   END IF;
+
+   COMMIT;
 
    ------------------------------------------------------------------------
-   -- 6. FINAL SUCCESS OUTPUT
+   -- 7. FINAL SUCCESS OUTPUT
    ------------------------------------------------------------------------
    DBMS_OUTPUT.PUT_LINE('==============================================');
    DBMS_OUTPUT.PUT_LINE('SUCCESS: Leave Request Actioned Successfully');
    DBMS_OUTPUT.PUT_LINE('Action Applied  : ' || UPPER(p_action));
-   DBMS_OUTPUT.PUT_LINE('Leave Request ID: ' || p_leave_request_id);
+   DBMS_OUTPUT.PUT_LINE('Notification ID : ' || p_notification_id);
+   DBMS_OUTPUT.PUT_LINE('Leave Request ID: ' || l_leave_request_id);
    DBMS_OUTPUT.PUT_LINE('Transaction ID  : ' || NVL(TO_CHAR(l_transaction_id), 'N/A'));
-   DBMS_OUTPUT.PUT_LINE('Notification Id : ' || l_notification_id);
+   DBMS_OUTPUT.PUT_LINE('Last Closed Ntf : ' || NVL(TO_CHAR(l_notification_id), 'N/A'));
    DBMS_OUTPUT.PUT_LINE('Actioned By PID : ' || l_actor_person_id);
    DBMS_OUTPUT.PUT_LINE('==============================================');
 
-   x_msg_data := 'Leave Request ' || p_leave_request_id || ' successfully ' || p_action || 'D';
-   OPEN p_recordset FOR SELECT x_msg_data as message, l_transaction_id as transaction_id, l_notification_id as notification_id FROM dual;
+   x_msg_data := 'Leave Request ' || l_leave_request_id || ' successfully ' || p_action || 'D';
+   OPEN p_recordset FOR
+      SELECT x_msg_data         AS message,
+             p_notification_id   AS notification_id,
+             l_transaction_id    AS transaction_id,
+             l_leave_request_id  AS leave_request_id
+      FROM dual;
    DBMS_OUTPUT.PUT_LINE('"Status":"SUCCESS","Message":"' || x_msg_data || '"}');
 
 EXCEPTION
    ------------------------------------------------------------------------
-   -- 7. FINAL SAFETY NET
+   -- 8. FINAL SAFETY NET
    ------------------------------------------------------------------------
    WHEN OTHERS THEN
       ROLLBACK;
-      x_return_status := 'E'; 
+      x_return_status := 'E';
       x_msg_data := 'Critical Error in ActionLeaveRequest: ' || SQLERRM;
       DBMS_OUTPUT.PUT_LINE('==============================================');
       DBMS_OUTPUT.PUT_LINE('Processed with Errors');
@@ -3869,7 +4073,6 @@ EXCEPTION
       DBMS_OUTPUT.PUT_LINE('"Status":"ERROR","Message":"' || x_msg_data || '"}');
 
 END ActionLeaveRequest;
-
 
 
 /* =========================================================================
@@ -5000,6 +5203,7 @@ AS
    l_assigned_user     VARCHAR2(100);
    l_step_id           NUMBER;
    l_req_notification_id NUMBER;
+   l_effective_date     DATE;
 
 BEGIN
    x_return_status := 'S';
@@ -5206,8 +5410,9 @@ IF UPPER(p_action) = 'APPROVE' THEN
 
       -- 2. Get values from staging (transaction step values)
       SELECT MAX(CASE WHEN name = 'P_EMPLOYEE_NUMBER' THEN varchar2_value END),
-             MAX(CASE WHEN name = 'P_MARITAL_STATUS' THEN varchar2_value END)
-      INTO   l_emp_number, l_marital_status
+             MAX(CASE WHEN name = 'P_MARITAL_STATUS' THEN varchar2_value END),
+             MAX(CASE WHEN name = 'P_EFFECTIVE_DATE' THEN date_value END)
+      INTO   l_emp_number, l_marital_status,l_effective_date
       FROM   hr_api_transaction_steps s,
              hr_api_transaction_values v
       WHERE  s.transaction_step_id = v.transaction_step_id
@@ -5215,8 +5420,10 @@ IF UPPER(p_action) = 'APPROVE' THEN
 
       -- 3. Direct update using employee_number
       UPDATE per_all_people_f
-      SET    marital_status = l_marital_status
+      SET    marital_status = l_marital_status,
+             effective_start_date = l_effective_date             
       WHERE  employee_number = l_emp_number
+      
       AND    SYSDATE BETWEEN effective_start_date AND effective_end_date;
 
       DBMS_OUTPUT.PUT_LINE('Updated marital status for employee: ' || l_emp_number);
@@ -8086,6 +8293,8 @@ end;
 
 DBMS_OUTPUT.PUT_LINE('notifiaction id : ' || p_notification_id);
 DBMS_OUTPUT.PUT_LINE('recipient role: ' || l_recipient_role);
+DBMS_OUTPUT.PUT_LINE('recipient role: ' || l_item_key);
+
    -- ============================================================
    -- Core WF call
    -- ============================================================
@@ -9764,96 +9973,6 @@ EXCEPTION
 
 END UpdateEmpImg;
 
-
-PROCEDURE GetEmployeePendingActions_o1 (
-    p_emp_num        IN  VARCHAR2,
-    p_email          IN  VARCHAR2,
-    p_username       IN  VARCHAR2,
-    x_return_status  OUT VARCHAR2,
-    x_msg_data       OUT VARCHAR2,
-    p_recordset      OUT SYS_REFCURSOR
-)
-IS
-    l_person_id   NUMBER;
-    l_username    VARCHAR2(100);
-BEGIN
-    x_return_status := 'E';
-    x_msg_data      := NULL;
-
-    ------------------------------------------------------------------
-    -- 1. Fetch PERSON_ID and USERNAME (keep it flexible & simple)
-    ------------------------------------------------------------------
-    BEGIN
-        SELECT papf.person_id,
-               fu.user_name
-        INTO   l_person_id,
-               l_username
-        FROM   per_all_people_f papf
-               LEFT JOIN fnd_user fu
-                   ON fu.employee_id = papf.person_id
-        WHERE  (papf.employee_number = p_emp_num
-                OR papf.email_address = p_email
-                OR fu.user_name = p_username)
-        AND    SYSDATE BETWEEN papf.effective_start_date 
-                           AND papf.effective_end_date
-        AND    ROWNUM = 1;
-
-    EXCEPTION
-        WHEN NO_DATA_FOUND THEN
-            x_msg_data := 'Employee not found';
-            RETURN;
-        WHEN OTHERS THEN
-            x_msg_data := 'Error fetching employee: ' || SQLERRM;
-            RETURN;
-    END;
-
-    ------------------------------------------------------------------
-    -- 2. Open cursor for Pending WF Notifications
-    ------------------------------------------------------------------
-    OPEN p_recordset FOR
-    SELECT
-        wn.notification_id,
-        wn.message_type,
-        wn.message_name,
-        wn.subject,
-        wn.status,
-        wn.begin_date,
-        wn.due_date,
-        wn.priority,
-        wn.from_user,
-        wn.recipient_role,
-        wn.more_info_role,
-        wn.item_key,
-        CASE
-            WHEN UPPER(hat.section_display_name) LIKE '%MARITAL%'        THEN 'Marital Status'
-            WHEN UPPER(hat.section_display_name) LIKE '%DEPENDENT%'      THEN 'Dependent'
-            WHEN UPPER(hat.section_display_name) LIKE '%CIVIL%'          THEN 'Civil ID'
-            WHEN UPPER(hat.section_display_name) LIKE '%ADDRESS%'        THEN 'Address'
-            WHEN UPPER(hat.section_display_name) LIKE '%LEAVE%'          THEN 'Leave'
-            ELSE hat.section_display_name
-        END AS identifier
-    FROM wf_notifications wn
-    LEFT JOIN hr_api_transactions hat
-        ON hat.item_key = wn.item_key   -- adjust if join key differs
-    WHERE wn.status = 'OPEN'
-    AND (
-            wn.recipient_role = l_username
-         OR wn.recipient_role = p_username
-        )
-    ORDER BY wn.begin_date DESC;
-
-    ------------------------------------------------------------------
-    -- 3. Success
-    ------------------------------------------------------------------
-    x_return_status := 'S';
-    x_msg_data      := 'Success';
-
-EXCEPTION
-    WHEN OTHERS THEN
-        x_return_status := 'E';
-        x_msg_data      := 'Unexpected error: ' || SQLERRM;
-END GetEmployeePendingActions_o1;
-
 PROCEDURE GetEmployeePendingActions (
     p_emp_num        IN  VARCHAR2,
     p_email          IN  VARCHAR2,
@@ -9870,22 +9989,33 @@ BEGIN
     x_msg_data      := NULL;
 
     ------------------------------------------------------------------
-    -- 1. Fetch PERSON_ID and USERNAME
+    -- 1. Fetch PERSON_ID and USERNAME with strict priority
     ------------------------------------------------------------------
     BEGIN
-        SELECT papf.person_id,
-               fu.user_name
-        INTO   l_person_id,
-               l_username
-        FROM   per_all_people_f papf
-               LEFT JOIN fnd_user fu
-                   ON fu.employee_id = papf.person_id
-        WHERE  (papf.employee_number = p_emp_num
-                OR papf.email_address = p_email
-                OR fu.user_name = p_username)
-        AND    SYSDATE BETWEEN papf.effective_start_date 
-                           AND papf.effective_end_date
-        AND    ROWNUM = 1;
+        SELECT person_id, user_name
+        INTO   l_person_id, l_username
+        FROM (
+            SELECT papf.person_id,
+                   fu.user_name,
+                   CASE 
+                       WHEN fu.user_name = p_username THEN 1
+                       WHEN papf.employee_number = p_emp_num AND fu.user_name IS NOT NULL THEN 2
+                       WHEN papf.employee_number = p_emp_num THEN 3
+                       WHEN papf.email_address = p_email AND fu.user_name IS NOT NULL THEN 4
+                       WHEN papf.email_address = p_email THEN 5
+                       ELSE 6
+                   END as match_priority
+            FROM   per_all_people_f papf
+                   LEFT JOIN fnd_user fu
+                       ON fu.employee_id = papf.person_id
+            WHERE  (fu.user_name = p_username
+                    OR (papf.employee_number = p_emp_num AND p_emp_num IS NOT NULL)
+                    OR (papf.email_address = p_email AND p_email IS NOT NULL))
+            AND    SYSDATE BETWEEN papf.effective_start_date 
+                               AND papf.effective_end_date
+            ORDER BY match_priority ASC
+        )
+        WHERE ROWNUM = 1;
     EXCEPTION
         WHEN NO_DATA_FOUND THEN
             x_msg_data := 'Employee not found';
@@ -9896,9 +10026,12 @@ BEGIN
     END;
 
     ------------------------------------------------------------------
-    -- 2. Open cursor with 25+ Subject-based identifiers
+    -- 2. Open cursor with corrected joins and filters
     ------------------------------------------------------------------
-  /*  OPEN p_recordset FOR
+    OPEN p_recordset FOR
+    ------------------------------------------------------------------
+    -- 2. Open cursor with corrected joins and filters
+    ------------------------------------------------------------------
     SELECT
         wn.notification_id,
         wn.message_type,
@@ -9912,137 +10045,110 @@ BEGIN
         wn.recipient_role,
         wn.more_info_role,
         wn.item_key,
+        hats.transaction_id,
+
+        ------------------------------------------------------------------
+        -- NEW: how this notification reached the current recipient
+        ------------------------------------------------------------------
         CASE
-            -- Leave & Time
-            WHEN UPPER(wn.subject) LIKE '%LEAVE OF ABSENCE%'  THEN 'Leave Request'
-            WHEN UPPER(wn.subject) LIKE '%ABSENCE%'           THEN 'Absence Entry'
-            
-            -- Personal & Identity
-            WHEN UPPER(wn.subject) LIKE '%PERSONAL INFO%'     THEN 'Personal Information Details'
-            WHEN UPPER(wn.subject) LIKE '%ADDRESS%'           THEN 'Address Update'
-            WHEN UPPER(wn.subject) LIKE '%PHONE%'             THEN 'Contact Details'
-            WHEN UPPER(wn.subject) LIKE '%MARITAL%'           THEN 'Marital Status'
-            WHEN UPPER(wn.subject) LIKE '%CIVIL ID%'          THEN 'Civil ID Update'
-            WHEN UPPER(wn.subject) LIKE '%NATIONAL ID%'       THEN 'National ID'
-            WHEN UPPER(wn.subject) LIKE '%PASSPORT%'          THEN 'Passport Info'
-            WHEN UPPER(wn.subject) LIKE '%VISA%'              THEN 'Visa Details'
-            
-            -- Family & Dependents
-            WHEN UPPER(wn.subject) LIKE '%DEPENDENT%'         THEN 'Dependent Update'
-            WHEN UPPER(wn.subject) LIKE '%BENEFICIARY%'       THEN 'Beneficiary Design.'
-            WHEN UPPER(wn.subject) LIKE '%EMERGENCY CONTACT%' THEN 'Emergency Contacts'
-            
-            -- Payroll & Finance
-            WHEN UPPER(wn.subject) LIKE '%BANK ACCOUNT%'      THEN 'Bank Account'
-            WHEN UPPER(wn.subject) LIKE '%PAYMENT METHOD%'    THEN 'Payment Method'
-            WHEN UPPER(wn.subject) LIKE '%SALARY%'            THEN 'Salary Change'
-            WHEN UPPER(wn.subject) LIKE '%EXPENSE%'           THEN 'Expense Report'
-            
-            -- Employment & Career
-            WHEN UPPER(wn.subject) LIKE '%ASSIGNMENT%'        THEN 'Assignment Change'
-            WHEN UPPER(wn.subject) LIKE '%POSITION%'          THEN 'Position Change'
-            WHEN UPPER(wn.subject) LIKE '%JOB%'               THEN 'Job Change'
-            WHEN UPPER(wn.subject) LIKE '%RESIGNATION%'       THEN 'Resignation'
-            WHEN UPPER(wn.subject) LIKE '%TERMINATION%'       THEN 'Separation'
-            WHEN UPPER(wn.subject) LIKE '%NEW HIRE%'          THEN 'Onboarding'
-            
-            -- Performance & Learning
-            WHEN UPPER(wn.subject) LIKE '%APPRAISAL%'         THEN 'Performance Review'
-            WHEN UPPER(wn.subject) LIKE '%LEARNING%'          THEN 'Training and Learning'
-            WHEN UPPER(wn.subject) LIKE '%ENROLLMENT%'        THEN 'Course Enrollment'
-            WHEN UPPER(wn.subject) LIKE '%QUALIFICATION%'     THEN 'Education and Certification'
-            WHEN UPPER(wn.subject) LIKE '%COMPETENCY%'        THEN 'Skill Update'
-            
-            -- Misc
-            WHEN UPPER(wn.subject) LIKE '%DOCUMENT%'          THEN 'Document Request'
-            WHEN UPPER(wn.subject) LIKE '%SPECIAL INFO%'      THEN 'Special Information Update'
-            
-            ELSE 'General Notification'
-        END AS identifier
+            -- Returned to the recipient for correction / more information.
+            -- Standard WF "Request Information" stamps MORE_INFO_ROLE.
+            WHEN wn.more_info_role IS NOT NULL
+              -- OR wn.message_name LIKE 'XXOOREDO%RETURN%'  -- enable/adjust if RFC uses a custom message
+                THEN 'RETURN_FOR_CORRECTION'
+
+            -- Full hand-over: WF_NOTIFICATION.Transfer updates BOTH
+            -- recipient_role and original_recipient, so it is
+            -- indistinguishable from a fresh row without the action history.
+            WHEN wc_last.last_action = 'TRANSFER'
+                THEN 'TRANSFER'
+
+            -- Delegation: WF_NOTIFICATION.Forward changes recipient_role
+            -- but preserves original_recipient (reliable even w/o comments).
+            WHEN wc_last.last_action = 'FORWARD'
+              OR wn.recipient_role <> wn.original_recipient
+                THEN 'FORWARD'
+
+            -- Generated by the workflow for its original approver.
+            ELSE 'NEW'
+        END AS notification_origin,
+
+        -- Additional required values
+        MAX(CASE
+                WHEN hatv.name = 'P_DOCUMENT_ID'
+                THEN hatv.varchar2_value
+            END) AS p_document_id,
+
+        MAX(CASE
+                WHEN hatv.name = 'P_WORKFLOW_TYPE'
+                THEN hatv.varchar2_value
+            END) AS p_workflow_type,
+
+        -- All transaction values as JSON
+        JSON_ARRAYAGG(
+            JSON_OBJECT(
+                'NAME'            VALUE hatv.name,
+                'VARCHAR2_VALUE'  VALUE hatv.varchar2_value,
+                'NUMBER_VALUE'    VALUE hatv.number_value,
+                'DATE_VALUE'      VALUE TO_CHAR(hatv.date_value,
+                                                'YYYY-MM-DD HH24:MI:SS')
+            )
+            RETURNING CLOB
+        ) AS transaction_values_json
+
     FROM wf_notifications wn
+
+    -- Join to master transaction table using both item_key and item_type (message_type)
+    LEFT JOIN hr_api_transactions hat
+           ON hat.item_key = wn.item_key
+          AND hat.item_type = wn.message_type
+
+    -- Join steps via transaction_id (relational key)
+    LEFT JOIN hr_api_transaction_steps hats
+           ON hats.transaction_id = hat.transaction_id
+
+    LEFT JOIN hr_api_transaction_values hatv
+           ON hatv.transaction_step_id = hats.transaction_step_id
+
+    ------------------------------------------------------------------
+    -- NEW: last routing action per notification (FORWARD / TRANSFER).
+    -- Predicate lives INSIDE the inline view so the outer LEFT JOIN is
+    -- not silently converted to an inner join. 1:1 on notification_id,
+    -- so it does NOT fan out the row set or distort the JSON aggregate.
+    ------------------------------------------------------------------
+    LEFT JOIN (
+        SELECT wc.notification_id,
+               MAX(wc.action) KEEP (DENSE_RANK LAST
+                                    ORDER BY wc.comment_date) AS last_action
+        FROM   wf_comments wc
+        WHERE  wc.action IS NOT NULL
+        GROUP  BY wc.notification_id
+    ) wc_last
+           ON wc_last.notification_id = wn.notification_id
+
     WHERE wn.status = 'OPEN'
-    AND (
-            wn.recipient_role = l_username
-         OR wn.recipient_role = p_username
-        )
-    ORDER BY wn.begin_date DESC;
-*/
+    AND   wn.recipient_role = l_username -- Filter strictly on resolved username
+    and   nvl(wn.FROM_USER,'A') != 'SYSADMIN'     -- Filter out system notification
+    and   wn.MAIL_STATUS !='FAILED'
 
+    GROUP BY
+        wn.notification_id,
+        wn.message_type,
+        wn.message_name,
+        wn.subject,
+        wn.status,
+        wn.begin_date,
+        wn.due_date,
+        wn.priority,
+        wn.from_user,
+        wn.recipient_role,
+        wn.original_recipient,   -- NEW (referenced by CASE)
+        wn.more_info_role,
+        wn.item_key,
+        hats.transaction_id,
+        wc_last.last_action      -- NEW (referenced by CASE)
 
-
-OPEN p_recordset FOR
-SELECT
-    wn.notification_id,
-    wn.message_type,
-    wn.message_name,
-    wn.subject,
-    wn.status,
-    wn.begin_date,
-    wn.due_date,
-    wn.priority,
-    wn.from_user,
-    wn.recipient_role,
-    wn.more_info_role,
-    wn.item_key,
-    hats.transaction_id,
-
-    -- Additional required values
-    MAX(CASE
-            WHEN hatv.name = 'P_DOCUMENT_ID'
-            THEN hatv.varchar2_value
-        END) AS p_document_id,
-
-    MAX(CASE
-            WHEN hatv.name = 'P_WORKFLOW_TYPE'
-            THEN hatv.varchar2_value
-        END) AS p_workflow_type,
-
-    -- All transaction values as JSON
-    JSON_ARRAYAGG(
-        JSON_OBJECT(
-            'NAME'            VALUE hatv.name,
-            'VARCHAR2_VALUE'  VALUE hatv.varchar2_value,
-            'NUMBER_VALUE'    VALUE hatv.number_value,
-            'DATE_VALUE'      VALUE TO_CHAR(hatv.date_value,
-                                            'YYYY-MM-DD HH24:MI:SS')
---            'CLOB_VALUE'      VALUE hatv.clob_value
-        )
-        RETURNING CLOB
-    ) AS transaction_values_json
-
-FROM wf_notifications wn
-
-LEFT JOIN hr_api_transaction_steps hats
-       ON hats.item_key = wn.item_key
-
-LEFT JOIN hr_api_transaction_values hatv
-       ON hatv.transaction_step_id = hats.transaction_step_id
-
-WHERE wn.status = 'OPEN'
-AND (
-        wn.recipient_role = l_username
-     OR wn.recipient_role =p_username
-    )
-
-GROUP BY
-    wn.notification_id,
-    wn.message_type,
-    wn.message_name,
-    wn.subject,
-    wn.status,
-    wn.begin_date,
-    wn.due_date,
-    wn.priority,
-    wn.from_user,
-    wn.recipient_role,
-    wn.more_info_role,
-    wn.item_key,
-    hats.transaction_id
-
-ORDER BY wn.NOTIFICATION_ID DESC;
-
-
-
+    ORDER BY wn.NOTIFICATION_ID DESC;
 
     ------------------------------------------------------------------
     -- 3. Success
@@ -10055,6 +10161,140 @@ EXCEPTION
         x_return_status := 'E';
         x_msg_data      := 'Unexpected error: ' || SQLERRM;
 END GetEmployeePendingActions;
+
+
+
+PROCEDURE ActionLeaveApproveReject
+(
+   p_notification_id    IN  NUMBER,
+   p_action             IN  VARCHAR2,          -- 'APPROVE' or 'REJECT'
+   p_comment            IN  VARCHAR2,
+   x_return_status      OUT NOCOPY VARCHAR2,
+   x_msg_data           OUT NOCOPY VARCHAR2,
+   p_recordset          OUT SYS_REFCURSOR
+)
+IS
+   -- ------------------------------------------------------------------
+   -- 'RESULT' is the Workflow-reserved response attribute that maps to
+   -- the notification activity's completion result -- do not change the
+   -- attribute name. The lookup CODES, however, depend on the message's
+   -- RESULT lookup type: standard WF approval uses APPROVED/REJECTED,
+   -- many HR/SSHR AME messages use APPROVE/REJECT. VERIFY the codes with
+   -- the diagnostic block below against the actual leave message before
+   -- promoting past TEST -- a wrong code closes the notification but
+   -- routes the process down the default/NULL branch.
+   -- ------------------------------------------------------------------
+   c_result_attr    CONSTANT VARCHAR2(30) := 'RESULT';
+   c_approve_code   CONSTANT VARCHAR2(30) := 'APPROVE';
+   c_reject_code    CONSTANT VARCHAR2(30) := 'REJECT';
+
+   l_action         VARCHAR2(30);
+   l_result_code    VARCHAR2(30);
+   l_recipient_role wf_notifications.recipient_role%TYPE;
+   l_status         wf_notifications.status%TYPE;
+   l_message_name   wf_notifications.message_name%TYPE;
+   l_message_type   wf_notifications.message_type%TYPE;
+   l_comment        VARCHAR2(4000);
+   l_error_msg      VARCHAR2(2000);
+
+   e_validation     EXCEPTION;
+
+   -- Guarantee p_recordset is always fetchable (success or error path).
+   PROCEDURE open_result IS
+   BEGIN
+      OPEN p_recordset FOR
+         SELECT p_notification_id                         AS notification_id,
+                x_return_status                           AS return_status,
+                x_msg_data                                AS return_message,
+                l_action                                  AS action_taken,
+                l_result_code                             AS result_code,
+                l_recipient_role                          AS responder_role,
+                ( SELECT status
+                    FROM wf_notifications
+                   WHERE notification_id = p_notification_id ) AS notification_status
+           FROM dual;
+   END open_result;
+
+BEGIN
+   x_return_status := fnd_api.g_ret_sts_success;
+
+   -- 1. Input validation -----------------------------------------------
+   IF p_notification_id IS NULL THEN
+      l_error_msg := 'p_notification_id is required.';
+      RAISE e_validation;
+   END IF;
+
+   l_action := UPPER(TRIM(p_action));
+   IF l_action NOT IN ('APPROVE','REJECT') THEN
+      l_error_msg := 'p_action must be APPROVE or REJECT. Received: '||p_action;
+      RAISE e_validation;
+   END IF;
+
+   l_comment := SUBSTRB(p_comment, 1, 4000);
+
+   -- 2. Fetch notification and confirm it can be actioned --------------
+   BEGIN
+      SELECT recipient_role, status, message_name, message_type
+        INTO l_recipient_role, l_status, l_message_name, l_message_type
+        FROM wf_notifications
+       WHERE notification_id = p_notification_id;
+   EXCEPTION
+      WHEN NO_DATA_FOUND THEN
+         l_error_msg := 'Notification '||p_notification_id||' does not exist.';
+         RAISE e_validation;
+   END;
+
+   IF l_status <> 'OPEN' THEN
+      l_error_msg := 'Notification '||p_notification_id||' is not OPEN (status='
+                     ||l_status||'); it cannot be actioned.';
+      RAISE e_validation;
+   END IF;
+
+   IF l_recipient_role IS NULL THEN
+      l_error_msg := 'Notification '||p_notification_id
+                     ||' has no recipient_role; cannot determine responder.';
+      RAISE e_validation;
+   END IF;
+
+   -- 3. Map action to the RESULT lookup code ---------------------------
+   l_result_code := CASE l_action
+                       WHEN 'APPROVE' THEN c_approve_code
+                       WHEN 'REJECT'  THEN c_reject_code
+                    END;
+
+   -- 4. Stamp RESULT, then respond as the recipient role ---------------
+   wf_notification.setattrtext
+   (
+      nid    => p_notification_id,
+      aname  => c_result_attr,
+      avalue => l_result_code
+   );
+
+   wf_notification.respond
+   (
+      nid             => p_notification_id,
+      respond_comment => l_comment,
+      responder       => l_recipient_role,
+      action_source   => NULL
+   );
+
+   x_msg_data := 'Notification '||p_notification_id||' actioned as '||l_action
+                 ||' (RESULT='||l_result_code||') by '||l_recipient_role||'.';
+
+   open_result;
+
+EXCEPTION
+   WHEN e_validation THEN
+      x_return_status := fnd_api.g_ret_sts_error;
+      x_msg_data      := l_error_msg;
+      open_result;
+   WHEN OTHERS THEN
+      x_return_status := fnd_api.g_ret_sts_unexp_error;
+      x_msg_data      := 'Unexpected error responding to notification '
+                         ||p_notification_id||': '||SQLERRM;
+      open_result;
+END ActionLeaveApproveReject;
+
 
 
 END XXOOREDO_PEOPLE_APPS;
